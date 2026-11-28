@@ -12,38 +12,18 @@ public struct ProfileIntervals: Sendable {
 
 }
 
-struct SignpostedPanelUpdate: Sendable {
+@MainActor
+struct SignpostedPanelUpdate {
 
-    let receive: @Sendable (ReadingState) async -> Void
+    let receive: (ReadingState) -> Void
     let intervals: ProfileIntervals
 
-    func callAsFunction(_ state: ReadingState) async {
+    func callAsFunction(_ state: ReadingState) {
 
         let end = intervals.begin("PanelUpdate")
         defer { end() }
-        await receive(state)
+        receive(state)
     }
-}
-
-struct SignpostedTranscriptFile: SessionTranscriptFile {
-
-    let base: any SessionTranscriptFile
-    let intervals: ProfileIntervals
-
-    func write(_ state: CallState) async throws {
-
-        let end = intervals.begin("TranscriptWrite")
-        defer { end() }
-        try await base.write(state)
-    }
-
-    func replaceMicrophone(in state: CallState, with segments: [TranscriptSegment]) async throws {
-        try await base.replaceMicrophone(in: state, with: segments)
-    }
-
-    func close() async { await base.close() }
-
-    func attributeSpeakers() async -> Transcript.Attributed? { await base.attributeSpeakers() }
 }
 
 struct SignpostedRecognizer: Recognizer {

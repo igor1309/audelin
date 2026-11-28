@@ -1,6 +1,5 @@
 import Foundation
 import Recording
-import Session
 
 struct LoggingModels: SessionModels {
     let base: any SessionModels
@@ -85,27 +84,12 @@ struct LoggingTranscript: SessionTranscript {
         try await log.call("open", path: folder.id) { try await base.open(in: folder) }
     }
     func close() async throws { try await log.call("close") { try await base.close() } }
+    func finishFeed() async { try? await log.call("finishFeed") { await base.finishFeed() } }
 }
 
-struct LoggingRecordingSession: RecordingSession {
-    let base: any RecordingSession
-    let sink: any LogSink
+struct LoggingOutput: SessionOutput {
+    let base: SessionPieces
+    let log: PortLog
 
-    func begin(id: UInt64) async -> RecordingSessionReport {
-        sink.write(.init(category: .recording, message: "begin id=\(id) called"))
-        let report = await base.begin(id: id)
-        switch report {
-        case .ready, .ended, .failed, .callSilent, .callCreated:
-            sink.write(.init(category: .recording, message: "begin id=\(id) report=\(report)"))
-        case let .cannotRecord(error):
-            sink.write(.init(category: .recording, message: "begin id=\(id) report=cannotRecord", error: error))
-        }
-        return report
-    }
-
-    func end(id: UInt64) async {
-        sink.write(.init(category: .recording, message: "end id=\(id) called"))
-        await base.end(id: id)
-        sink.write(.init(category: .recording, message: "end id=\(id) finished"))
-    }
+    func release() async { try? await log.call("release") { await base.release() } }
 }

@@ -3,23 +3,54 @@ import Testing
 
 @Suite struct SummariesShutdownReducerTests {
     let format = FormatSpy()
-    static let interrupted: [SummariesState.Call.Stage] = [.starting, .identifying, .checkpointing, .noting, .publishing, .saving, .discarding]
+    static let interrupted: [SummariesState.Call.Stage] = [.starting, .identifying, .checkpointing, .noting, .publishing, .saving]
 
     @Test(arguments: interrupted) func shutdownInterruptsRunningCallsAndDrains(stage: SummariesState.Call.Stage) {
         var state = make(["call": stage, "other": .pending])
         state.calls["call"]?.warning = true
         assert(state, .shutdown) {
             $0.lifecycle = .draining; $0.dispatch = false; $0.releasing = true
-            $0.calls["call"]?.stage = .interrupted; $0.calls["call"]?.status = "interrupted:true"
+            $0.calls["call"]?.stage = .interrupted; $0.calls["call"]?.status = "interrupted:true"; $0.calls["call"]?.retryable = true
         }
         #expect(format.payloads == [.init(stage: .interrupted, warning: true)])
+    }
+    @Test(arguments: SummariesCancelReducerTests.answers)
+    func acceptedCancellationDrainsThroughTheResultAndDiscard(stage: SummariesState.Call.Stage, event: SummariesEvent) {
+        let reducer = SummariesReducer(format: format.call, badge: { _ in .none })
+        let initial = make(["call": stage])
+        let cancelled = reducer.reduce(initial, .cancel("call")).0
+        let draining = reducer.reduce(cancelled, .shutdown)
+        var expected = cancelled; expected.lifecycle = .draining; expected.dispatch = false
+        #expect(draining.0 == expected)
+        #expect(draining.1 == nil)
+        let result = reducer.reduce(draining.0, event)
+        expected.calls["call"]?.stage = .discarding; expected.calls["call"]?.status = "discarding:false"
+        #expect(result.0 == expected)
+        #expect(result.1 == .discard(makeJob()))
+        let discarded = reducer.reduce(result.0, .discarded("call"))
+        expected.calls["call"] = nil; expected.lifecycle = .settled
+        #expect(discarded.0 == expected)
+        #expect(discarded.1 == nil)
+    }
+    @Test func shutdownWaitsForAnAlreadyRunningDiscard() {
+        let state = make(["call": .discarding])
+        assert(state, .shutdown) { $0.lifecycle = .draining; $0.dispatch = false }
+        assert(state, .shutdown, delivers: nil)
+    }
+    @Test func discardFailureEndsTheDrainWithAFailure() {
+        let state = make(["call": .discarding], lifecycle: .draining, dispatch: false)
+        assert(state, .storageFailed("call")) {
+            $0.lifecycle = .settled; $0.calls["call"]?.stage = .failed
+            $0.calls["call"]?.status = "failed:false"; $0.calls["call"]?.retryable = true
+        }
+        assert(state, .storageFailed("call"), delivers: nil)
     }
     @Test func shutdownDeliversOneReleaseOfEveryRunningJob() {
         assert(make(["a": .noting, "b": .saving, "c": .pending, "d": .succeeded]), .shutdown,
                delivers: .release([job("a"), job("b")]))
     }
     @Test func shutdownWithNothingRunningEnds() {
-        assert(make(["call": .pending, "done": .succeeded]), .shutdown) { $0.lifecycle = .ended; $0.dispatch = false }
+        assert(make(["call": .pending, "done": .succeeded]), .shutdown) { $0.lifecycle = .settled; $0.dispatch = false }
         #expect(format.payloads.isEmpty)
     }
     @Test func shutdownWithNothingRunningDeliversNothing() {
@@ -29,15 +60,15 @@ import Testing
     func shutdownWaitsForStorageAnswersInFlight(stage: SummariesState.Call.Stage) {
         assert(make(["call": stage]), .shutdown) { $0.lifecycle = .draining; $0.dispatch = false }
     }
-    @Test(arguments: [SummariesState.Lifecycle.draining, .ended]) func aSecondShutdownChangesNothing(lifecycle: SummariesState.Lifecycle) {
+    @Test(arguments: [SummariesState.Lifecycle.draining, .settled]) func aSecondShutdownChangesNothing(lifecycle: SummariesState.Lifecycle) {
         assert(make(["call": .noting], lifecycle: lifecycle), .shutdown)
     }
-    @Test(arguments: [SummariesState.Lifecycle.draining, .ended]) func aSecondShutdownDeliversNothing(lifecycle: SummariesState.Lifecycle) {
+    @Test(arguments: [SummariesState.Lifecycle.draining, .settled]) func aSecondShutdownDeliversNothing(lifecycle: SummariesState.Lifecycle) {
         assert(make(["call": .noting], lifecycle: lifecycle), .shutdown, delivers: nil)
     }
 
     @Test func theReleaseEndsADrainWithNothingInFlight() {
-        assert(makeDraining(["call": .interrupted]), .released) { $0.releasing = false; $0.lifecycle = .ended }
+        assert(makeDraining(["call": .interrupted]), .released) { $0.releasing = false; $0.lifecycle = .settled }
     }
     @Test func theReleaseKeepsDrainingWhileAnAnswerIsInFlight() {
         assert(makeDraining(["call": .interrupted, "other": .claiming]), .released) { $0.releasing = false }
@@ -50,7 +81,7 @@ import Testing
     }
     @Test func theLastAnswerInFlightEndsADrainWhoseReleaseAnswered() {
         assert(make(["call": .claiming], lifecycle: .draining, dispatch: false), .claimed("call", owned: true, .init(stage: .pending, job: job("call")))) {
-            $0.lifecycle = .ended
+            $0.lifecycle = .settled
             $0.calls["call"] = .init(stage: .pending, job: job("call"), status: "pending:false")
         }
     }
@@ -69,8 +100,23 @@ import Testing
     }
 
     @Test func refreshReloadsObservedCalls() {
-        assert(make(["b": .observed, "a": .observed, "c": .noting]), .refresh)
+        assert(make(["b": .observed, "a": .observed, "c": .noting]), .refresh) { $0.refreshing = true }
         #expect(format.payloads.isEmpty)
+    }
+    @Test func refreshWithoutObservedCallsChangesNothing() {
+        assert(make(["c": .noting]), .refresh)
+    }
+    @Test func aRefreshWhileOneRunsChangesNothing() {
+        var state = make(["a": .observed]); state.refreshing = true
+        assert(state, .refresh)
+    }
+    @Test func aRefreshWhileOneRunsDeliversNothing() {
+        var state = make(["a": .observed]); state.refreshing = true
+        assert(state, .refresh, delivers: nil)
+    }
+    @Test func aReloadEndsTheRefresh() {
+        var state = make(["a": .observed]); state.refreshing = true
+        assert(state, .reloaded([:])) { $0.refreshing = false }
     }
     @Test func refreshDeliversReloadOfObservedCalls() {
         assert(make(["b": .observed, "a": .observed, "c": .noting]), .refresh, delivers: .reload(["a", "b"]))
@@ -78,8 +124,29 @@ import Testing
     @Test func refreshWithoutObservedCallsDeliversNothing() {
         assert(make(["c": .noting]), .refresh, delivers: nil)
     }
+    @Test func refreshReloadsStoppedJobsAnotherProcessMayRunAgain() {
+        assert(make(["a": .interrupted, "b": .failed]), .refresh) { $0.refreshing = true }
+    }
+    @Test func refreshDeliversReloadOfStoppedJobs() {
+        assert(make(["a": .interrupted, "b": .failed]), .refresh, delivers: .reload(["a", "b"]))
+    }
+    @Test func refreshSkipsAFailedCallWithoutAJob() {
+        assert(makeState(calls: ["a": .init(stage: .failed)]), .refresh)
+    }
+    @Test func refreshOfAFailedCallWithoutAJobDeliversNothing() {
+        assert(makeState(calls: ["a": .init(stage: .failed)]), .refresh, delivers: nil)
+    }
+    @Test func aReloadedInterruptedCallFollowsAnotherProcesssRetry() {
+        let record = SummariesSaved(stage: .observed, job: job("a"))
+        assert(make(["a": .interrupted]), .reloaded(["a": record])) {
+            $0.calls["a"] = .init(stage: .observed, job: job("a"), status: "observed:false")
+        }
+    }
+    @Test func aReloadedInterruptedCallDeliversNothing() {
+        assert(make(["a": .interrupted]), .reloaded(["a": .init(stage: .observed, job: job("a"))]), delivers: nil)
+    }
     @Test func refreshAfterTheEndDeliversNothing() {
-        assert(make(["a": .observed], lifecycle: .ended), .refresh, delivers: nil)
+        assert(make(["a": .observed], lifecycle: .settled), .refresh, delivers: nil)
     }
     @Test(arguments: [(SummariesState.Call.Stage.pending, SummariesState.Call.Stage.observed), (.noting, .noting), (.succeeded, .succeeded)])
     func aReloadedCallTakesItsSavedJob(saved: SummariesState.Call.Stage, stage: SummariesState.Call.Stage) {
@@ -109,11 +176,11 @@ import Testing
     private func assert(_ state: SummariesState, _ event: SummariesEvent, changes: (inout SummariesState) -> Void = { _ in },
                         sourceLocation: SourceLocation = #_sourceLocation) {
         var expected = state; changes(&expected)
-        #expect(SummariesReducer(format: format.call).reduce(state, event).0 == expected, sourceLocation: sourceLocation)
+        #expect(SummariesReducer(format: format.call, badge: { _ in .none }).reduce(state, event).0 == expected, sourceLocation: sourceLocation)
     }
     private func assert(_ state: SummariesState, _ event: SummariesEvent, delivers effect: SummariesEffect?,
                         sourceLocation: SourceLocation = #_sourceLocation) {
-        #expect(SummariesReducer(format: format.call).reduce(state, event).1 == effect, sourceLocation: sourceLocation)
+        #expect(SummariesReducer(format: format.call, badge: { _ in .none }).reduce(state, event).1 == effect, sourceLocation: sourceLocation)
     }
 }
 
@@ -121,6 +188,12 @@ import Testing
 private func job(_ call: String) -> Job { var job = makeJob(); job.call = call; return job }
 
 @Suite struct SummariesShutdownEffectHandlerTests {
+    @Test func releaseStopsEveryJobsGeneration() async {
+        let generation = GenerationsSpy()
+        var other = makeJob(); other.call = "other"
+        _ = await makeSUT(generation: generation).handle(.release([makeJob(), other]))
+        #expect(generation.payloads == [.cancel(makeJob()), .cancel(other)])
+    }
     @Test func releaseFreesEveryJobAndDeliversReleased() async {
         let storage = StorageSpy()
         var other = makeJob(); other.call = "other"
@@ -142,14 +215,15 @@ private func job(_ call: String) -> Job { var job = makeJob(); job.call = call; 
         #expect(event == .reloaded([:]))
     }
     @Test func releaseAndReloadDoNothingElse() async {
-        let preparation = PreparationSpy(job: nil), claims = ClaimsSpy(), starts = StartsSpy(), generation = GenerationsSpy()
-        let sut = SummariesEffectHandler(preparation: preparation, claims: claims, records: RecordsSpy(), starts: starts,
+        let preparation = PreparationSpy(), claims = ClaimsSpy(), starts = StartsSpy(), generation = GenerationsSpy()
+        let sut = SummariesEffectHandler(keeping: { true }, templates: TemplatesSpy(), preparation: preparation, claims: claims, records: RecordsSpy(), starts: starts,
                                          storage: StorageSpy(), generation: generation)
         _ = await sut.handle(.release([makeJob()])); _ = await sut.handle(.reload(["a"]))
-        #expect(preparation.payloads.isEmpty && claims.payloads.isEmpty && starts.payloads.isEmpty && generation.payloads.isEmpty)
+        #expect(preparation.payloads.isEmpty && claims.payloads.isEmpty && starts.payloads.isEmpty && generation.payloads == [.cancel(makeJob())])
     }
-    private func makeSUT(records: RecordsSpy = RecordsSpy(), storage: StorageSpy = StorageSpy()) -> SummariesEffectHandler {
-        .init(preparation: PreparationSpy(job: nil), claims: ClaimsSpy(), records: records, starts: StartsSpy(),
-              storage: storage, generation: GenerationsSpy())
+    private func makeSUT(records: RecordsSpy = RecordsSpy(), storage: StorageSpy = StorageSpy(),
+                         generation: GenerationsSpy = GenerationsSpy()) -> SummariesEffectHandler {
+        .init(keeping: { true }, templates: TemplatesSpy(), preparation: PreparationSpy(), claims: ClaimsSpy(), records: records, starts: StartsSpy(),
+              storage: storage, generation: generation)
     }
 }

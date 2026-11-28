@@ -1,3 +1,4 @@
+import CallDetail
 import CallsListUI
 import Foundation
 import Observation
@@ -72,6 +73,16 @@ struct CallsDetailTests {
         await sut.waitDetail { $0?.content == .notes("# Ready") }
     }
 
+    @Test func aBadgeChangeWithoutAStatusChangeReachesTheDetail() async {
+        let sut = Fixture()
+        sut.calls.show()
+        await sut.calls.send(.read(a))
+
+        sut.summaries.badges[a] = .pending
+
+        await sut.waitDetail { $0?.content == .preparing }
+    }
+
     @Test func aSearchThatHidesTheSelectedCallEmptiesTheDetailAndClearingItBringsItBack() async throws {
         let sut = Fixture(notes: [a: "# A notes"])
         await sut.calls.send(.select(a))
@@ -85,6 +96,32 @@ struct CallsDetailTests {
 
         await sut.calls.send(.search(""))
         await sut.waitDetail { $0?.content == .notes("# A notes") }
+        #expect(sut.calls.state.selectedID == a)
+    }
+
+    @Test func aRetryOfferThatChangesAloneReachesTheShownDetail() async {
+        let sut = Fixture()
+        sut.calls.show()
+        sut.summaries.badges = [b: .failed]
+        sut.summaries.statuses = [b: "Лимит запросов"]
+        sut.summaries.retryable = [b]
+        await sut.calls.send(.select(b))
+        await sut.waitDetail { $0?.content == .failed(reason: "Лимит запросов", canRetry: true) }
+
+        sut.summaries.retryable = []
+
+        await sut.waitDetail { $0?.content == .failed(reason: "Лимит запросов", canRetry: false) }
+    }
+
+    @Test func aSearchThatMatchesTheSelectedCallByItsNotesBringsItsDetailBack() async {
+        let sut = Fixture(notes: [a: "# A notes about budgets"])
+        await sut.calls.send(.select(a))
+        await sut.waitDetail { $0?.content == .notes("# A notes about budgets") }
+
+        await sut.calls.send(.search("budgets"))
+
+        await sut.waitDetail { $0?.content == .notes("# A notes about budgets") && sut.calls.state.search?.searching == false }
+        #expect(sut.calls.state.rows.map(\.id) == [a])
         #expect(sut.calls.state.selectedID == a)
     }
 
@@ -219,7 +256,7 @@ private struct Unreadable: LocalizedError { var errorDescription: String? { "н�
             .init(id: b, title: "B", start: Date(timeIntervalSince1970: 32_400), duration: 120),
         ])
         calls = AudelinCalls(
-            inputs: RecordingsInputs(state: { listing }, send: { [unowned self] in sent.append($0) }),
+            inputs: RecordingsInputs(state: { listing }, send: { [unowned self] in sent.append($0) }, states: { AsyncStream { $0.yield(listing); $0.finish() } }),
             timeZone: .gmt, now: { Date(timeIntervalSince1970: 40_000) }, recordingState: { .init() },
             location: { [unowned self] in folder($0) }, openFolder: { [unowned self] in opened.append($0); return true },
             present: {}, summaryStatuses: { [summaries] in summaries.statuses }, summaryBadges: { [summaries] in summaries.badges },
@@ -231,12 +268,13 @@ private struct Unreadable: LocalizedError { var errorDescription: String? { "н�
                 readWaiters.removeAll { $0.count <= reads.count }
                 ready.forEach { $0.resume() }
                 if unreadable.contains(id) { throw Unreadable() }
-                return self.notes[id].map { (text: $0, made: nil) }
+                return self.notes[id].map { .init(current: .init(text: $0, made: nil)) }
             },
             makeSummary: { [unowned self] in made.append($0) }, cancelSummary: { [unowned self] in cancelled.append($0) },
             copy: { [unowned self] in copies.append($0) }, readCall: { [unowned self] in readCalls += 1; readDetails.append(calls.detail?.id) },
             retryableSummaries: { [summaries] in summaries.retryable },
-            retrySummary: { [unowned self] in retried.append($0) })
+            retrySummary: { [unowned self] in retried.append($0) },
+            callText: { [unowned self] id in .init(notes: self.notes[id], transcript: []) })
     }
 
     func waitHeld() async { while release == nil { await Task.yield() } }

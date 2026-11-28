@@ -59,7 +59,7 @@ struct TranscriptLogTests {
             .entry(.init(id: 2, time: "12:45", speaker: .them, settled: "theirs")),
         ]))))
 
-        #expect(text.string == "\u{FFFC}\t12:44\tmine\n\u{FFFC}\t12:45\ttheirs")
+        #expect(text.string == "\t12:44\t\u{FFFC}\tmine\n\t12:45\t\u{FFFC}\ttheirs")
         #expect(Transcript.text(in: NSRange(location: 0, length: text.string.utf16.count), of: text.attributedString()) == "mine\ntheirs")
         var symbols: [String?] = []
         let whole = NSRange(location: 0, length: text.string.utf16.count)
@@ -67,8 +67,8 @@ struct TranscriptLogTests {
             if let value = value as? NSTextAttachment { symbols.append(value.image?.accessibilityDescription) }
         }
         #expect(symbols == ["я", "они"])
-        #expect(attribute(.foregroundColor, of: "12:44", in: text) as? NSColor == NSColor(GlassLedger.light.me))
-        #expect(attribute(.foregroundColor, of: "12:45", in: text) as? NSColor == NSColor(GlassLedger.light.them))
+        #expect(try foregroundColor(of: "12:44", in: text).isEqual(NSColor(GlassLedger.light.me)))
+        #expect(try foregroundColor(of: "12:45", in: text).isEqual(NSColor(GlassLedger.light.them)))
     }
 
     @Test func aSpeakerNameSitsOnItsOwnLineOutsideTheSelection() throws {
@@ -78,9 +78,9 @@ struct TranscriptLogTests {
             .entry(.init(id: 2, time: "12:45", speaker: .them, settled: "deploy", label: nil)),
         ]))))
 
-        #expect(text.string == "\tАнна Королёва\n\u{FFFC}\t12:44\tпривет\n\u{FFFC}\t12:45\tdeploy")
+        #expect(text.string == "\tАнна Королёва\n\t12:44\t\u{FFFC}\tпривет\n\t12:45\t\u{FFFC}\tdeploy")
         #expect(Transcript.text(in: NSRange(location: 0, length: text.string.utf16.count), of: text.attributedString()) == "привет\ndeploy")
-        #expect(attribute(.foregroundColor, of: "Анна", in: text) as? NSColor == NSColor(GlassLedger.light.them))
+        #expect(try foregroundColor(of: "Анна", in: text).isEqual(NSColor(GlassLedger.light.them)))
         #expect((attribute(.font, of: "Анна", in: text) as? NSFont)?.pointSize == GlassLedger.light.typeCaption)
     }
 
@@ -90,7 +90,7 @@ struct TranscriptLogTests {
             .entry(.init(id: 1, time: "12:44", speaker: .them, settled: "привет", label: "Анна", labelIsTentative: true)),
         ]))))
         #expect(attribute(.obliqueness, of: "Анна", in: text) as? CGFloat == 0.2)
-        #expect(attribute(.foregroundColor, of: "Анна", in: text) as? NSColor == NSColor(GlassLedger.light.gutter))
+        #expect(try foregroundColor(of: "Анна", in: text).isEqual(NSColor(GlassLedger.light.gutter)))
     }
 
     @Test func placesALateGroupWhereItsMinutesWere() throws {
@@ -187,9 +187,9 @@ struct TranscriptLogTests {
         let edit = rows.update(.init(entries: many(800) + [newest("по слог")]), style: style)
 
         // From the newline that opens its paragraph.
-        let start = (first.text.string as NSString).range(of: "13:10").location - ("\n\u{FFFC}\t" as NSString).length
+        let start = (first.text.string as NSString).range(of: "13:10").location - ("\n\t" as NSString).length
         #expect(edit.range == NSRange(location: start, length: first.text.length - start))
-        #expect(edit.entries.last?.body.location == start + ("\n\u{FFFC}\t13:10\t" as NSString).length)
+        #expect(edit.entries.last?.body.location == start + ("\n\t13:10\t\u{FFFC}\t" as NSString).length)
     }
 
     @Test func anUpdateBehindUnchangedSealedRowsAppliesCleanly() {
@@ -862,6 +862,11 @@ struct TranscriptLogTests {
 
         let origin = fragment.layoutFragmentFrame.origin
         return line.typographicBounds.offsetBy(dx: origin.x + text.textContainerOrigin.x, dy: origin.y + text.textContainerOrigin.y)
+    }
+
+    private func foregroundColor(of part: String, in text: NSTextView,
+                                 sourceLocation: SourceLocation = #_sourceLocation) throws -> NSColor {
+        try #require(attribute(.foregroundColor, of: part, in: text) as? NSColor, sourceLocation: sourceLocation)
     }
 
     private func attribute(_ key: NSAttributedString.Key, of part: String, in text: NSTextView) -> Any? {

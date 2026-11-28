@@ -6,6 +6,8 @@ let package = Package(
     defaultLocalization: "ru",
     platforms: [.macOS(.v26)],
     products: [
+        .library(name: "TemplateFiles", targets: ["TemplateFiles"]),
+        .library(name: "NotesGeneration", targets: ["NotesGeneration"]),
         .library(name: "SummarySettings", targets: ["SummarySettings"]),
         .library(name: "SummaryJobs", targets: ["SummaryJobs"]),
         .library(name: "SummaryFiles", targets: ["SummaryFiles"]),
@@ -13,7 +15,10 @@ let package = Package(
         .library(name: "BleedCleanup", targets: ["BleedCleanup"]),
         .library(name: "SpeakerIdentification", targets: ["SpeakerIdentification"]),
         .library(name: "SpeakerNaming", targets: ["SpeakerNaming"]),
+        .library(name: "NameCarry", targets: ["NameCarry"]),
+        .library(name: "ReRecognition", targets: ["ReRecognition"]),
         .library(name: "CallObservation", targets: ["CallObservation"]),
+        .library(name: "CallNames", targets: ["CallNames"]),
         .library(name: "ZoomAccessibility", targets: ["ZoomAccessibility"]),
         .library(name: "BrowserBridge", targets: ["BrowserBridge"]),
         .library(name: "CallDiarizer", targets: ["CallDiarizer"]),
@@ -22,11 +27,17 @@ let package = Package(
         .library(name: "BlockingTestWork", targets: ["BlockingTestWork"]),
         .library(name: "SplitRows", targets: ["SplitRows"]),
         .library(name: "Lifecycle", targets: ["Lifecycle"]),
-        .library(name: "CallNotes", targets: ["CallNotes"]),
         .library(name: "Calls", targets: ["Calls"]),
+        .library(name: "CallsStorage", targets: ["CallsStorage"]),
+        .library(name: "CallDetail", targets: ["CallDetail"]),
+        .library(name: "NotesMenu", targets: ["NotesMenu"]),
+        .library(name: "CallsList", targets: ["CallsList"]),
         .library(name: "Recordings", targets: ["Recordings"]),
         .library(name: "CallsListUI", targets: ["CallsListUI"]),
         .library(name: "CallsSearch", targets: ["CallsSearch"]),
+        .library(name: "CallTags", targets: ["CallTags"]),
+        .library(name: "TagsFile", targets: ["TagsFile"]),
+        .library(name: "AgentsFile", targets: ["AgentsFile"]),
         .library(name: "CallAudioProbe", targets: ["CallAudioProbe"]),
         .library(name: "CallAudioAccess", targets: ["CallAudioAccess"]),
         .library(name: "CallAppProcesses", targets: ["CallAppProcesses"]),
@@ -50,15 +61,22 @@ let package = Package(
         .library(name: "Preferences", targets: ["Preferences"]),
         .library(name: "RecordedCapture", targets: ["RecordedCapture"]),
         .library(name: "Reading", targets: ["Reading"]),
+        .library(name: "TranscriptLayout", targets: ["TranscriptLayout"]),
         .library(name: "Recording", targets: ["Recording"]),
         .library(name: "SettingsUI", targets: ["SettingsUI"]),
-        .library(name: "Session", targets: ["Session"]),
         .library(name: "SideText", targets: ["SideText"]),
         .library(name: "SystemAudioCapture", targets: ["SystemAudioCapture"]),
         .library(name: "TrackFile", targets: ["TrackFile"]),
         .library(name: "TranscriptFormat", targets: ["TranscriptFormat"]),
+        .library(name: "TranscriptJoin", targets: ["TranscriptJoin"]),
+        .library(name: "TranscriptSplit", targets: ["TranscriptSplit"]),
+        .library(name: "SplitPoints", targets: ["SplitPoints"]),
+        .library(name: "SplitPreparation", targets: ["SplitPreparation"]),
         .library(name: "TranscriptFile", targets: ["TranscriptFile"]),
         .library(name: "SavePacing", targets: ["SavePacing"]),
+        .library(name: "LatestText", targets: ["LatestText"]),
+        .library(name: "TranscriptFinalization", targets: ["TranscriptFinalization"]),
+        .library(name: "RecordingConditions", targets: ["RecordingConditions"]),
         .library(name: "TranscriptWriting", targets: ["TranscriptWriting"]),
         .library(name: "TwoPassRecognizer", targets: ["TwoPassRecognizer"]),
     ],
@@ -69,6 +87,12 @@ let package = Package(
         .package(url: "https://github.com/swiftlang/swift-markdown.git", from: "0.6.0"),
     ],
     targets: [
+        .target(name: "ReRecognition", dependencies: ["NameCarry"]),
+        .testTarget(name: "ReRecognitionTests", dependencies: ["ReRecognition"]),
+        .target(name: "TemplateFiles"),
+        .testTarget(name: "TemplateFilesTests", dependencies: ["TemplateFiles"]),
+        .target(name: "NotesGeneration"),
+        .testTarget(name: "NotesGenerationTests", dependencies: ["NotesGeneration"]),
         .target(name: "SummarySettings"),
         .testTarget(name: "SummarySettingsTests", dependencies: ["SummarySettings", "BlockingTestWork"]),
         .target(name: "SummaryJobs"),
@@ -85,8 +109,12 @@ let package = Package(
         .testTarget(name: "SpeakerIdentificationTests", dependencies: ["SpeakerIdentification", "BlockingTestWork"]),
         .target(name: "SpeakerNaming"),
         .testTarget(name: "SpeakerNamingTests", dependencies: ["SpeakerNaming"]),
+        .target(name: "NameCarry"),
+        .testTarget(name: "NameCarryTests", dependencies: ["NameCarry"]),
         .target(name: "CallObservation"),
         .testTarget(name: "CallObservationTests", dependencies: ["CallObservation"]),
+        .target(name: "CallNames", dependencies: ["CallObservation", "SpeakerNaming"]),
+        .testTarget(name: "CallNamesTests", dependencies: ["CallNames", "SpeakerNaming"]),
         .target(name: "ZoomAccessibility"),
         .target(name: "CallDiarizer", dependencies: ["AudioConversion", "ModelLoading", .product(name: "FluidAudio", package: "FluidAudio")]),
         .testTarget(name: "CallDiarizerTests", dependencies: ["CallDiarizer", "BlockingTestWork"]),
@@ -96,15 +124,30 @@ let package = Package(
         .testTarget(name: "BrowserBridgeTests", dependencies: ["BrowserBridge", "CallObservation"], resources: [.copy("Fixtures")]),
 
         .testTarget(name: "SourceChecksTests", dependencies: ["BlockingTestWork"]),
+        .target(name: "NotesMenu"),
+        .testTarget(name: "NotesMenuTests", dependencies: ["NotesMenu"]),
+        .target(name: "CallDetail"),
+        .testTarget(name: "CallDetailTests", dependencies: ["CallDetail"]),
+        .target(name: "CallsList"),
+        .testTarget(name: "CallsListTests", dependencies: ["CallsList"]),
         .target(name: "Calls", dependencies: ["CallFolderName"]),
+        .target(name: "CallsStorage", dependencies: ["Calls", "Recordings", "SummaryFiles"]),
+        .testTarget(name: "CallsStorageTests", dependencies: ["CallsStorage", "Calls", "CallFolder", "Recordings", "SummaryFiles"]),
         .target(name: "CallsSearch"),
+        .target(name: "CallTags"),
+        .testTarget(name: "CallTagsTests", dependencies: ["CallTags"]),
+        .target(name: "TagsFile"),
+        .testTarget(name: "TagsFileTests", dependencies: ["TagsFile"]),
+        .target(name: "AgentsFile"),
+        .testTarget(name: "AgentsFileTests", dependencies: ["AgentsFile", "CallFolder", "TagsFile"], resources: [.copy("Fixtures")]),
         .target(name: "Recordings"),
         .target(name: "CallsListUI", dependencies: ["GlassLedger"], resources: [.process("Resources")]),
         .target(name: "NotesMarkdown", dependencies: [.product(name: "Markdown", package: "swift-markdown")]),
         .testTarget(name: "NotesMarkdownTests", dependencies: ["NotesMarkdown"]),
         .target(name: "SummaryPreviewUI", dependencies: ["GlassLedger"], resources: [.process("Resources")]),
         .target(name: "CallsWindowUI", dependencies: ["GlassLedger", "NotesMarkdown", "SummaryPreviewUI"]),
-        .testTarget(name: "CallsWindowUITests", dependencies: ["CallsWindowUI", "SummaryPreviewUI"]),
+        .testTarget(name: "CallsWindowUITests", dependencies: ["CallsWindowUI", "SummaryPreviewUI", "GlassLedger", "RenderedText"],
+                    exclude: ["References"]),
         .testTarget(name: "SummaryPreviewUITests", dependencies: ["SummaryPreviewUI", "GlassLedger", "NotesMarkdown", "RenderedText"]),
         .testTarget(name: "CallsSearchTests", dependencies: ["CallsSearch"]),
         .testTarget(name: "CallsTests", dependencies: ["Calls", "TrackFile", "BlockingTestWork"]),
@@ -150,7 +193,10 @@ let package = Package(
             name: "Lifecycle"
         ),
         .target(
-            name: "CallNotes"
+            name: "TranscriptFinalization"
+        ),
+        .target(
+            name: "RecordingConditions"
         ),
         .target(
             name: "LiveAudio"
@@ -201,6 +247,8 @@ let package = Package(
             name: "Reading",
             dependencies: ["SplitRows"]
         ),
+        .target(name: "TranscriptLayout"),
+        .testTarget(name: "TranscriptLayoutTests", dependencies: ["TranscriptLayout", "SplitRows"]),
         .target(
             name: "SplitRows"
         ),
@@ -211,9 +259,6 @@ let package = Package(
             name: "SettingsUI",
             dependencies: ["GlassLedger"],
             resources: [.process("Resources")]
-        ),
-        .target(
-            name: "Session"
         ),
         .target(
             name: "SideText"
@@ -231,8 +276,17 @@ let package = Package(
         ),
         .target(name: "SavePacing"),
         .testTarget(name: "SavePacingTests", dependencies: ["SavePacing"]),
+        .target(name: "LatestText"),
+        .testTarget(name: "LatestTextTests", dependencies: ["LatestText"]),
         .target(name: "TranscriptFormat"),
         .testTarget(name: "TranscriptFormatTests", dependencies: ["TranscriptFormat"]),
+        .target(name: "TranscriptJoin"),
+        .testTarget(name: "TranscriptJoinTests", dependencies: ["TranscriptJoin"]),
+        .target(name: "TranscriptSplit"),
+        .testTarget(name: "TranscriptSplitTests", dependencies: ["TranscriptSplit"]),
+        .target(name: "SplitPreparation"),
+        .target(name: "SplitPoints"),
+        .testTarget(name: "SplitPointsTests", dependencies: ["SplitPoints"]),
         .target(
             name: "TranscriptFile"
         ),
@@ -296,8 +350,12 @@ let package = Package(
             dependencies: ["Lifecycle"]
         ),
         .testTarget(
-            name: "CallNotesTests",
-            dependencies: ["CallNotes"]
+            name: "TranscriptFinalizationTests",
+            dependencies: ["TranscriptFinalization"]
+        ),
+        .testTarget(
+            name: "RecordingConditionsTests",
+            dependencies: ["RecordingConditions"]
         ),
         .testTarget(
             name: "LiveAudioTests",
@@ -346,7 +404,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SettingsUITests",
-            dependencies: ["SettingsUI", "RenderedText"]
+            dependencies: ["SettingsUI", "GlassLedger", "RenderedText"]
         ),
         .testTarget(
             name: "SideTextTests",

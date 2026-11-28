@@ -66,52 +66,78 @@ extension SettingsView {
     }
 
     var generalPage: some View {
-        VStack(alignment: .leading, spacing: tokens.space24) {
+        VStack(alignment: .leading, spacing: tokens.space20) {
 
             row(text(.languageRow)) { segmented(state.general.language, id: "language") { event(.selectLanguage($0)) } }
             row(text(.appearanceRow)) { segmented(state.general.appearance, id: "appearance") { event(.selectAppearance($0)) } }
+            if let agents = state.general.agents { row(text(.agentsRow)) { agentsOffer(agents) } }
         }
+    }
+
+    /// The AGENTS.md offer: what is missing, why it helps or why writing failed, and the button.
+    @ViewBuilder
+    func agentsOffer(_ agents: SettingsState.General.Agents) -> some View {
+
+        uiText(text(.agentsMissing), tokens.typeBody, tokens.text, .semibold)
+        uiText(agents.hint, tokens.typeSmall, tokens.gutter)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("agents-hint")
+        button(text(.agentsCreate), .secondary, id: "agents-create") { event(.createAgentsFile) }
     }
 
     /// Equal segments across the row; the selected one is raised on the track.
     @ViewBuilder
     func segmented<ID>(_ control: SettingsState.Segmented<ID>, id: String, select: @escaping (ID) -> Void) -> some View {
 
-        HStack(spacing: tokens.space2) {
-
-            ForEach(control.segments, id: \.id) { segment in
-
-                let isSelected = segment.id == control.selected
-
-                uiText(segment.title, tokens.typeSmall, isSelected ? tokens.text : tokens.sub, isSelected ? .semibold : .regular)
-                    .padding(.vertical, tokens.space4)
-                    .padding(.horizontal, tokens.space12)
-                    .frame(maxWidth: .infinity)
-                    .background {
-                        if isSelected {
-                            RoundedRectangle(cornerRadius: tokens.radiusControl)
-                                .fill(tokens.surface)
-                                .strokeBorder(tokens.rule, lineWidth: 1)
-                        }
-                    }
-            }
-        }
-        .padding(tokens.space2)
-        .background(tokens.btn, in: .rect(cornerRadius: tokens.radiusControl))
-        .accessibilityHidden(true)
-        .overlay {
-            SettingsSegmentsTarget(
-                titles: control.segments.map(\.title), enabled: control.segments.map(\.isEnabled),
-                selected: control.segments.firstIndex { $0.id == control.selected }, identifier: id,
-                segmentIdentifiers: control.segments.map { "\(id)-\($0.id)" },
-                select: { select(control.segments[$0].id) })
-        }
+        segmentTrack(
+            titles: control.segments.map(\.title), enabled: control.segments.map(\.isEnabled),
+            selected: control.segments.firstIndex { $0.id == control.selected }
+        )
+        .overlay { segmentsTarget(titles: control.segments.map(\.title), enabled: control.segments.map(\.isEnabled),
+                                  selected: control.segments.firstIndex { $0.id == control.selected }, id: id,
+                                  segmentIDs: control.segments.map { "\(id)-\($0.id)" }) { select(control.segments[$0].id) } }
 
         uiText(control.hint, tokens.typeSmall, tokens.gutter)
     }
 
+    /// The native-style track every segmented choice in Settings draws: a
+    /// raised thumb under the selected segment. Keyboard focus draws nothing.
+    func segmentTrack(
+        titles: [String],
+        enabled: [Bool],
+        selected: Int?,
+        data: Bool = false,
+        fill: Bool = true
+    ) -> some View {
+
+        SegmentTrack(count: titles.count, selected: selected, fill: fill, tokens: tokens) { index, isSelected in
+            let color = enabled[index] ? tokens.text : tokens.disText
+            if data {
+                dataText(titles[index], tokens.typeSmall, color, isSelected ? .medium : .regular)
+            } else {
+                uiText(titles[index], tokens.typeSmall, color, isSelected ? .medium : .regular)
+            }
+        }
+    }
+
+    /// AppKit target over a segment track: focus, clicks, arrow keys and the
+    /// radio-group accessibility.
+    func segmentsTarget(
+        titles: [String],
+        enabled: [Bool],
+        selected: Int?,
+        id: String,
+        segmentIDs: [String],
+        select: @escaping (Int) -> Void
+    ) -> some View {
+
+        SegmentsTarget(
+            titles: titles, enabled: enabled, selected: selected, identifier: id,
+            segmentIdentifiers: segmentIDs, select: select)
+    }
+
     var recordingPage: some View {
-        VStack(alignment: .leading, spacing: tokens.space24) {
+        VStack(alignment: .leading, spacing: tokens.space20) {
 
             row(text(.recordingRow)) { recording }
             row(text(.folderRow)) { folder }
@@ -126,19 +152,25 @@ extension SettingsView {
         }
     }
 
+    /// The tab bar is the same segmented track; each tab stays its own
+    /// button to the keyboard and assistive apps.
+    /// The tab bar is the same segmented picker as Language and Appearance:
+    /// one Tab stop, arrow keys switch tabs, each tab a radio button.
     var tabs: some View {
-        HStack(spacing: tokens.space4) {
-            tab(text(.generalTab), .general)
-            tab(text(.recordingTab), .recording)
-            tab(text(.callNotesTab), .callNotes)
-        }
-    }
 
-    func tab(_ title: String, _ tab: SettingsState.Tab) -> some View {
-        button(title, state.selectedTab == tab ? .primary : .secondary, fill: true, id: "tab-\(tab.rawValue)", selected: state.selectedTab == tab) {
-            event(.selectTab(tab))
+        let all: [(String, SettingsState.Tab)] = [
+            (text(.generalTab), .general), (text(.recordingTab), .recording), (text(.callNotesTab), .callNotes),
+        ]
+        let titles = all.map(\.0)
+        let selected = all.firstIndex { $0.1 == state.selectedTab }
+
+        return segmentTrack(
+            titles: titles, enabled: titles.map { _ in true }, selected: selected
+        )
+        .overlay {
+            segmentsTarget(titles: titles, enabled: titles.map { _ in true }, selected: selected, id: "tabs",
+                           segmentIDs: all.map { "tab-\($0.1.rawValue)" }) { event(.selectTab(all[$0].1)) }
         }
-        .accessibilityIdentifier("tab-\(tab.rawValue)")
     }
 
     var tokens: GlassLedger { config.tokens(for: scheme) }
@@ -167,16 +199,17 @@ extension SettingsView {
         text(string, tokens.data(size, weight), tokens.fontData, size, color)
     }
 
+    /// A Settings section: its name as a header, its controls below at full width.
     func row(
         _ name: String,
         @ViewBuilder control: () -> some View
     ) -> some View {
 
-        HStack(alignment: .top, spacing: tokens.space16) {
+        VStack(alignment: .leading, spacing: tokens.space8) {
 
-            uiText(name, tokens.typeBody, tokens.sub)
-                .padding(.top, tokens.space6)
-                .frame(width: config.labelWidth, alignment: .leading)
+            uiText(name, tokens.typeSmall, tokens.sub, .semibold)
+                .padding(.horizontal, tokens.space4)
+                .accessibilityAddTraits(.isHeader)
 
             VStack(alignment: .leading, spacing: tokens.space6) {
 
@@ -184,6 +217,24 @@ extension SettingsView {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    /// A grouped card of System Settings rows, with a rule between rows.
+    func group(@ViewBuilder rows: () -> some View) -> some View {
+
+        VStack(alignment: .leading, spacing: tokens.space12) {
+
+            rows()
+        }
+        .padding(tokens.space12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tokens.surface, in: .rect(cornerRadius: tokens.radiusCard))
+        .overlay(RoundedRectangle(cornerRadius: tokens.radiusCard).strokeBorder(tokens.rule, lineWidth: 1))
+    }
+
+    var groupRule: some View {
+
+        Rectangle().fill(tokens.rule).frame(height: 1)
     }
 }
 
@@ -194,22 +245,15 @@ extension SettingsView {
     @ViewBuilder
     var recording: some View {
 
-        checkbox(text(.recordsCalls), isOn: state.recordsCalls) {
-            event(.setRecordsCalls($0))
+        group {
+            toggle(text(.recordsCalls), note: text(.recordsCallsNote), isOn: state.recordsCalls, id: "records-calls") {
+                event(.setRecordsCalls($0))
+            }
+            groupRule
+            toggle(text(.liveText), note: text(.liveTextNote), isOn: state.liveText, id: "live-text") {
+                event(.setLiveText($0))
+            }
         }
-        uiText(
-            text(.recordsCallsNote),
-            tokens.typeSmall,
-            tokens.gutter
-        )
-        checkbox(text(.liveText), isOn: state.liveText) {
-            event(.setLiveText($0))
-        }
-        uiText(
-            text(.liveTextNote),
-            tokens.typeSmall,
-            tokens.gutter
-        )
     }
 
     @ViewBuilder
@@ -306,27 +350,18 @@ extension SettingsView {
 
         HStack(spacing: tokens.space8) {
 
-            HStack(spacing: tokens.space2) {
+            let titles = chunk.options.map { text(.chunkSeconds, $0) }
+            let selected = chunk.options.firstIndex(of: chunk.selected)
 
-                ForEach(chunk.options, id: \.self) { seconds in
-
-                    let isSelected = seconds == chunk.selected
-
-                    Button { event(.selectChunk(seconds)) } label: {
-
-                        dataText(text(.chunkSeconds, seconds), tokens.typeSmall, isSelected ? tokens.selText : tokens.text)
-                            .padding(.vertical, tokens.space4)
-                            .padding(.horizontal, tokens.space12)
-                            .background(
-                                isSelected ? tokens.selBg : .clear,
-                                in: .rect(cornerRadius: tokens.radiusControl)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
+            segmentTrack(
+                titles: titles, enabled: titles.map { _ in true }, selected: selected,
+                data: true, fill: false
+            )
+            .fixedSize()
+            .overlay {
+                segmentsTarget(titles: titles, enabled: titles.map { _ in true }, selected: selected, id: "chunk",
+                               segmentIDs: chunk.options.map { "chunk-\($0)" }) { event(.selectChunk(chunk.options[$0])) }
             }
-            .padding(tokens.space2)
-            .background(tokens.btn, in: .rect(cornerRadius: tokens.radiusControl))
 
             dataText("DEBUG", tokens.typeCaption, tokens.warn, .semibold)
                 .padding(.vertical, tokens.space2)
@@ -346,44 +381,28 @@ extension SettingsView {
 
 extension SettingsView {
 
-    func checkbox(
+    /// A System Settings row: the title and its note on the left, the native switch on the right.
+    func toggle(
         _ label: String,
+        note: String? = nil,
         isOn: Bool,
-        id: String? = nil,
+        id: String,
         set: @escaping (Bool) -> Void
     ) -> some View {
 
-        let content = HStack(spacing: tokens.space8) {
+        HStack(alignment: .top, spacing: tokens.space12) {
 
-            ZStack {
+            VStack(alignment: .leading, spacing: tokens.space2) {
 
-                RoundedRectangle(cornerRadius: tokens.radiusBar)
-                    .fill(isOn ? tokens.selBg : tokens.surface)
-
-                if isOn {
-
-                    Text("✓")
-                        .font(tokens.ui(tokens.typeSmall, .semibold))
-                        .foregroundStyle(tokens.selText)
-                } else {
-
-                    RoundedRectangle(cornerRadius: tokens.radiusBar)
-                        .strokeBorder(tokens.sub, lineWidth: 1)
-                }
+                uiText(label, tokens.typeBody, tokens.text)
+                if let note { uiText(note, tokens.typeSmall, tokens.gutter) }
             }
-            .frame(width: 16, height: 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityHidden(true)
 
-            uiText(label, tokens.typeBody, tokens.text)
-        }
-        return Group {
-            if let id {
-                content.accessibilityHidden(true).overlay {
-                    SettingsPressTarget(title: label, identifier: id, isEnabled: true, checked: isOn) { set(!isOn) }
-                }
-            } else {
-                Button { set(!isOn) } label: { content.contentShape(.rect) }
-                    .buttonStyle(.plain)
-            }
+            SettingsSwitch(title: label, identifier: id, isOn: isOn, set: set)
+                .controlSize(.small)
+                .fixedSize()
         }
     }
 

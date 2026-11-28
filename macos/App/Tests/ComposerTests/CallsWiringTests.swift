@@ -1,3 +1,4 @@
+import Synchronization
 import BlockingTestWork
 import CallFolder
 import Calls
@@ -16,10 +17,16 @@ import Testing
 struct CallsWiringTests {
     @Test func callsReadTranscriptLinesThroughTranscriptFormatWithWordsAsWritten() {
         let markdown = "# Transcript\n\n**Me** 00:00:05\nпо OKR\\_2 и *да*\n\n**Them 1** 01:02:03 (filled in later)\nСогласен\n"
-        #expect(SummaryStorage.transcriptLines(markdown) == [
+        #expect(transcriptLines(markdown) == [
             .init(start: 5, words: "по OKR\\_2 и *да*", label: "Me"),
             .init(start: 3_723, words: "Согласен", label: "Them 1"),
         ])
+    }
+
+    @Test func aNamedSpeakersLinesCarryItsName() {
+        let markdown = "# Transcript\n\n**Them 2** 00:00:05\nДа\n\n## Speakers\n\n- Them 1: unknown\n- Them 2: Анна\n\n"
+            + #"<!-- audelin-speakers {"revision":1,"schemaVersion":1,"speakers":[{"id":"a","state":"diarized"},{"id":"b","name":"Анна","state":"confirmed"}]} -->"# + "\n"
+        #expect(transcriptLines(markdown).map(\.label) == ["Them 2 (Анна)"])
     }
 
     @Test func mappingNamesTheFailedCallAndProtectsOnlyTheRecording() {
@@ -40,6 +47,23 @@ struct CallsWiringTests {
             #expect(callsListState(state, timeZone: .gmt, now: .distantFuture, text: .init(language: .russian)).deleteID == nil)
             #expect(callsListState(state, timeZone: .gmt, now: .distantFuture, text: .init(language: .russian)).deleteBody == nil)
         }
+    }
+
+    @Test func mappingShowsMergeModeItsMarksTheWarningAndARunningMerge() {
+        var state = RecordingsState()
+        state.calls = [call("C", title: "Later"), call("B"), call("A", title: "Earlier")]
+        state.mergeSelection = ["A", "C"]
+        func mapped() -> CallsListState { callsListState(state, timeZone: .gmt, now: .distantFuture, text: .init(language: .russian)) }
+        #expect(mapped().merge == nil)
+        state.phase = .merging
+        #expect(mapped().merge == .init(marked: ["A", "C"]))
+        #expect(!mapped().busy)
+        state.phase = .warnedFarApart
+        #expect(mapped().merge == .init(marked: ["A", "C"],
+                                        warning: "Между «Earlier» и «Later» есть звонки, которые не выбраны. Они останутся отдельными."))
+        state.phase = .runningMerge
+        #expect(mapped().merge == .init(marked: ["A", "C"], running: true))
+        #expect(!mapped().busy)
     }
 
     @Test func mappingOpensEachDayWithItsHeaderAndCount() {
@@ -232,19 +256,27 @@ struct CallsWiringTests {
     }
 
     @Test func recordingIDStaysProtectedUntilCleanupEnds() {
+        let reported = Mutex(RecordingSessionStatus())
+        let reducer = RecordingReducer(session: SessionReducer.reduce, status: { _ in reported.withLock { $0 } })
+        func report(_ status: RecordingSessionStatus, _ state: RecordingState, _ id: UInt64) -> RecordingState {
+            reported.withLock { $0 = status }
+            return reducer.reduce(state, .session(id: id, .textFeedFinished)).0
+        }
         var state = RecordingState(missing: [])
-        state = RecordingReducer.reduce(state, .userStart)
+        state = reducer.reduce(state, .userStart).0
         let session = state.session!.id
-        state = RecordingReducer.reduce(state, .sessionReported(id: session, .callCreated(id: "A")))
+        state = reducer.reduce(state, .folderClaimed(id: session, .granted(token: 1))).0
+        state = reducer.reduce(state, .callAudioPrepared(id: session, ready: true, liveText: false)).0
+        state = report(.init(callID: "A"), state, session)
         #expect(recordedCallID(state) == "A")
-        state = RecordingReducer.reduce(state, .sessionReported(id: session, .ready))
+        state = report(.init(callID: "A", recording: true), state, session)
         #expect(recordedCallID(state) == "A")
-        state = RecordingReducer.reduce(state, .userStop)
+        state = reducer.reduce(state, .userStop).0
         #expect(recordedCallID(state) == "A")
-        state = RecordingReducer.reduce(state, .sessionReported(id: session, .ended))
+        state = reducer.reduce(state, .sessionReported(id: session, .ended)).0
         #expect(recordedCallID(state) == nil)
         #expect(state.callID == nil)
-        state = RecordingReducer.reduce(state, .sessionReported(id: session, .callCreated(id: "stale")))
+        state = report(.init(callID: "stale"), state, session)
         #expect(state.callID == nil)
     }
 }

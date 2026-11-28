@@ -15,6 +15,8 @@ struct CallFolderTests {
         try await withCallsFolder { calls in
             let made = try maker(calls).make()
             #expect(made.url == calls.appendingPathComponent("2026.10.24-1405", isDirectory: true))
+            // The start is the minute the name tells, not the clock's second.
+            #expect(made.start == Date(timeIntervalSince1970: 1_792_818_300))
             try await expectDirectory(made.url)
             let places = [made.microphoneURL, made.callURL, made.transcriptURL]
             #expect(Set(places).count == 3)
@@ -84,6 +86,10 @@ struct CallFolderTests {
             #expect(made.map(\.url.lastPathComponent) == [
                 "2026.10.27-1124 Zoom", "2026.10.27-1124-2", "2026.10.27-1124-3 Zoom",
                 "2026.10.27-1124-4 a-b-c", "2026.10.27-1124-5 ----", "2026.10.27-1124-6",
+            ])
+            #expect(made.map(\.id) == [
+                "2026.10.27-1124", "2026.10.27-1124-2", "2026.10.27-1124-3",
+                "2026.10.27-1124-4", "2026.10.27-1124-5", "2026.10.27-1124-6",
             ])
             for folder in made { try await expectDirectory(folder.url) }
         }

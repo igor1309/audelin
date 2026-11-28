@@ -1,4 +1,4 @@
-import BlockingTestWork
+import CallNames
 import CallDiarizer
 import Foundation
 import LiveText
@@ -7,41 +7,21 @@ import TranscriptFormat
 @testable import CallText
 @testable import Composer
 
-/// After close, the transcript runs the after-call pass on the diarizer it was given.
+/// The after-call pass saves and returns the far side it attributed.
 @Suite(.timeLimit(.minutes(1)))
 struct AfterCallPassTests {
 
-    @Test func onlyAClosedFileIsDiarizedAndOnlyOnce() async throws {
-        try await withCallTrack { track in
-            let samples = Values<Int>()
-            let binding = PassBinding(nemotron: {
-                samples.append($0.count)
-                return [0, 4, 8, 12].enumerated().map { EngineTurn(speaker: "\($0.offset % 2)", start: Double($0.element), end: Double($0.element + 4)) }
-            })
-            let (_, bytes, writer) = try await zoomWriter(track: track, binding: binding)
-            #expect(await writer.attributeSpeakers() == nil)
-            #expect(samples.all.isEmpty)
-            await writer.close()
-            let attributed = try #require(await writer.attributeSpeakers())
-            #expect(attributed.speakers.map(\.id) == ["d0", "d1"])
-            #expect(await writer.attributeSpeakers() == attributed)
-            #expect(samples.all == [160])
-            #expect(await bytes.calls == ["write", "close", "replace"])
-        }
-    }
-
     @Test func aZoomCallIsDiarizedOnceForBothItsNamesAndItsSpeakers() async throws {
-        try await withCallTrack { track in
-            let samples = Values<Int>()
-            let binding = PassBinding(nemotron: {
-                samples.append($0.count)
-                return [0, 4, 8, 12].enumerated().map { EngineTurn(speaker: "\($0.offset % 2)", start: Double($0.element), end: Double($0.element + 4)) }
+        try await withPassTrack { track in
+            let tracks = Values<URL>()
+            let binding = PassDiarizer(turns: {
+                tracks.append($0)
+                return [0, 4, 8, 12].enumerated().map { CallDiarizer.Turn(speaker: $0.offset % 2, start: Double($0.element), end: Double($0.element + 4)) }
             })
-            let (logs, bytes, writer) = try await zoomWriter(track: track, binding: binding)
-            await writer.close()
-            _ = await writer.attributeSpeakers()
-            #expect(samples.all == [160])
-            #expect(await bytes.calls == ["write", "close", "replace"])
+            let (logs, bytes, pass, raw, evidence) = try await zoomPass(track: track, binding: binding)
+            _ = await pass.diarize(raw, evidence: evidence, outcomes: .init())
+            #expect(tracks.all == [track])
+            #expect(await bytes.calls == ["replace"])
             let text = try #require(await bytes.replaced.last)
             #expect(text.contains("**Them 1** 00:00:00\nfar1\n\n**Them 2** 00:00:04\nfar2\n\n**Them 1** 00:00:08\nfar3\n"))
             #expect(text.contains("- Them 1: Anna\n- Them 2: Boris\n"))
@@ -50,61 +30,57 @@ struct AfterCallPassTests {
     }
 
     @Test func aFailedPassOnAZoomCallKeepsTheTentativeNames() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in throw PassFailure() }, vbx: { throw PassFailure() })
-            let (logs, bytes, writer) = try await zoomWriter(track: track, binding: binding)
-            await writer.close()
-            _ = await writer.attributeSpeakers()
+        try await withPassTrack { track in
+            let binding = PassDiarizer(turns: { _ in throw PassFailure() })
+            let (logs, bytes, pass, raw, evidence) = try await zoomPass(track: track, binding: binding)
+            _ = await pass.diarize(raw, evidence: evidence, outcomes: .init())
             #expect(logs.all.map(\.message).contains { $0.hasPrefix("remote speakers failed") })
-            #expect(await bytes.calls == ["write", "close"])
-            await #expect(throws: (any Error).self) { try await writer.write(.init(status: .finished, entries: [], finalCount: 0)) }
+            #expect(await bytes.calls == [])
         }
     }
 
     @Test func aPassThatHearsNoOneKeepsTheLiveNamesTentative() async throws {
-        try await withCallTrack { track in
-            let names = LiveNameBoard()
-            let (_, bytes, writer) = try await zoomWriter(track: track, binding: PassBinding(nemotron: { _ in [] }),
+        try await withPassTrack { track in
+            let names = RecordingNames()
+            let (_, bytes, pass, raw, evidence) = try await zoomPass(track: track, binding: PassDiarizer(turns: { _ in [] }),
                                                           given: [1: "Anna", 2: "Boris"], names: names)
-            await writer.close()
-            #expect(await writer.attributeSpeakers() == nil)
-            #expect(await bytes.calls == ["write", "close"])
-            #expect(names.snapshot().rows == [1: "Anna", 2: "Boris"])
+            #expect(await pass.diarize(raw, evidence: evidence, outcomes: .init()) == nil)
+            #expect(await bytes.calls == [])
+            #expect(names.snapshot().rowNames == [1: "Anna", 2: "Boris"])
             #expect(!names.snapshot().confirmed)
         }
     }
 
-    @Test func aZoomCallConfirmsItsRowNamesAndAnnouncesThem() async throws {
-        try await withCallTrack { track in
-            let names = LiveNameBoard()
-            let heard = Values<[Int: String]>()
-            names.listen { heard.append($0) }
-            let (_, _, writer) = try await zoomWriter(track: track, binding: Self.alternating, names: names)
-            await writer.close()
-            _ = await writer.attributeSpeakers()
-            let board = names.snapshot()
-            #expect(board.rows == [1: "Anna", 2: "Boris", 3: "Anna"])
-            #expect(board.confirmed)
-            #expect(heard.all == [[1: "Anna", 2: "Boris", 3: "Anna"]])
+    @Test func aZoomCallHandsItsTurnsToCallNames() async throws {
+        try await withPassTrack { track in
+            let names = RecordingNames()
+            let heard = Values<[Int]>()
+            names.connect(diarized: { turns, rows in
+                if !turns.isEmpty { heard.append(rows.map(\.id)) }
+            }, finalized: {})
+            let (_, _, pass, raw, evidence) = try await zoomPass(track: track, binding: Self.alternating, names: names)
+            _ = await pass.diarize(raw, evidence: evidence, outcomes: .init())
+            #expect(heard.all == [[1, 2, 3]])
         }
     }
 
     @Test func aFailedAttributedSaveStillWritesTheCorrectedNamesOnEveryRow() async throws {
-        try await withCallTrack { track in
+        try await withPassTrack { track in
             let bytes = PassBytes(failingReplaces: 1)
-            let (logs, _, writer) = try await zoomWriter(track: track, binding: Self.alternating, given: [1: "Boris", 2: "Anna", 3: "Boris"], bytes: bytes)
-            await writer.close()
-            let returned = try #require(await writer.attributeSpeakers())
-            #expect(await bytes.calls == ["write", "close", "replace", "replace"])
-            let ids = Dictionary(uniqueKeysWithValues: returned.speakers.map { ($0.name, $0.id) })
-            #expect(returned.far.map(\.settled) == ["far1", "far2", "far3"])
-            #expect(returned.far.map(\.speaker) == [ids["Anna"], ids["Boris"], ids["Anna"]])
-            #expect(returned.speakers.map(\.state) == ["confirmed", "confirmed"])
+            let (logs, _, pass, raw, evidence) = try await zoomPass(track: track, binding: Self.alternating, given: [1: "Boris", 2: "Anna", 3: "Boris"], bytes: bytes)
+            let returned = try #require(await pass.diarize(raw, evidence: evidence, outcomes: .init()))
+            #expect(returned.diarizer == nil)
+            #expect(await bytes.calls == ["replace", "replace"])
+            let ids = Dictionary(uniqueKeysWithValues: returned.far.speakers.map { ($0.name, $0.id) })
+            #expect(returned.far.far.map(\.settled) == ["far1", "far2", "far3"])
+            #expect(returned.far.far.map(\.speaker) == [ids["Anna"], ids["Boris"], ids["Anna"]])
+            #expect(returned.far.speakers.map(\.state) == ["confirmed", "confirmed"])
             let text = try #require(await bytes.replaced.last)
+            #expect(TranscriptFormat.read(text).origin == expectedTranscriptOrigin(split: .nothingKept(release: .init(version: "test-version", build: "test-build"))))
             let anna = try #require(text.firstMatch(of: /- Them (\d): Anna/)?.1)
             let boris = try #require(text.firstMatch(of: /- Them (\d): Boris/)?.1)
-            let offered = summaryEntries(.init(status: .finished, entries: [], finalCount: 0), attributed: returned)
-            #expect(offered.map(\.label) == ["Them \(anna)", "Them \(boris)", "Them \(anna)"])
+            let offered = summaryEntries(.init(status: .finished, entries: [], finalCount: 0), attributed: returned.far)
+            #expect(offered.map(\.label) == ["Them \(anna) (Anna)", "Them \(boris) (Boris)", "Them \(anna) (Anna)"])
             #expect(text.contains("**Them \(anna)** 00:00:00\nfar1\n\n**Them \(boris)** 00:00:04\nfar2\n\n**Them \(anna)** 00:00:08\nfar3\n"))
             #expect(text.contains("\"state\":\"confirmed\""))
             #expect(!text.contains("tentative"))
@@ -112,26 +88,26 @@ struct AfterCallPassTests {
         }
     }
 
-    @Test func aFailedRenderingOnAZoomCallReplacesNothingAndCloses() async throws {
-        try await withCallTrack { track in
-            let (logs, bytes, writer) = try await zoomWriter(track: track, binding: Self.alternating, format: WholeFailingFormat())
-            await writer.close()
-            _ = await writer.attributeSpeakers()
-            #expect(await bytes.calls == ["write", "close"])
+    @Test func aFailedRenderingOnAZoomCallReplacesNothing() async throws {
+        try await withPassTrack { track in
+            let (logs, bytes, pass, raw, evidence) = try await zoomPass(track: track, binding: Self.alternating, format: WholeFailingFormat())
+            _ = await pass.diarize(raw, evidence: evidence, outcomes: .init())
+            #expect(await bytes.calls == [])
             #expect(logs.all.map(\.message).contains { $0.hasPrefix("after-call names not saved") })
         }
     }
 
     @Test func tentativeNamesSurviveAFailedDiarizationAndALaterRewrite() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in throw PassFailure() }, vbx: { throw PassFailure() })
-            let names = LiveNameBoard()
-            let (_, bytes, writer) = try await zoomWriter(track: track, binding: binding, given: [1: "Anna", 2: "Boris"], names: names)
-            await writer.close()
-            _ = await writer.attributeSpeakers()
-            #expect(names.snapshot().rows == [1: "Anna", 2: "Boris"])
+        try await withPassTrack { track in
+            let binding = PassDiarizer(turns: { _ in throw PassFailure() })
+            let names = RecordingNames()
+            let (_, bytes, pass, raw, evidence) = try await zoomPass(track: track, binding: binding, given: [1: "Anna", 2: "Boris"], names: names)
+            let attributed = await pass.diarize(raw, evidence: evidence, outcomes: .init())
+            #expect(names.snapshot().rowNames == [1: "Anna", 2: "Boris"])
             let state = CallState(status: .finished, entries: .init(tail: [far(1, 0, 3), far(2, 4, 7), far(3, 8, 11)]), finalCount: 3)
-            try await writer.replaceMicrophone(in: state, with: [])
+            let replacement = Transcript.microphoneReplacement(in: state, far: attributed?.far, names: names.snapshot(), heard: [])
+            let writer = WritingTranscript(file: bytes, format: TranscriptFormat(), names: names, origin: testTranscriptOrigin, sink: PassLog(entries: Values<LogEntry>()))
+            try await writer.replaceWhole(replacement.segments, speakers: replacement.speakers, outcomes: .init())
             let text = try #require(await bytes.replaced.last)
             #expect(text.contains("**Them 1** 00:00:00\nfar1\n\n**Them 2** 00:00:04\nfar2\n\n**Them** 00:00:08\nfar3\n"))
             #expect(text.contains("- Them 1: Anna\n- Them 2: Boris\n"))
@@ -139,55 +115,49 @@ struct AfterCallPassTests {
         }
     }
 
-    private static let alternating = PassBinding(nemotron: { _ in
-        [0, 4, 8, 12].enumerated().map { EngineTurn(speaker: "\($0.offset % 2)", start: Double($0.element), end: Double($0.element + 4)) }
+    private static let alternating = PassDiarizer(turns: { _ in
+        [0, 4, 8, 12].enumerated().map { CallDiarizer.Turn(speaker: $0.offset % 2, start: Double($0.element), end: Double($0.element + 4)) }
     })
 
     @Test func aCallWithoutZoomNamesGivesTheFarSideToItsSpeakers() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in
-                [EngineTurn(speaker: "3", start: 0, end: 2), EngineTurn(speaker: "5", start: 2, end: 4), EngineTurn(speaker: "3", start: 4, end: 6)]
+        try await withPassTrack { track in
+            let binding = PassDiarizer(turns: { _ in
+                [CallDiarizer.Turn(speaker: 3, start: 0, end: 2), CallDiarizer.Turn(speaker: 5, start: 2, end: 4), CallDiarizer.Turn(speaker: 3, start: 4, end: 6)]
             })
-            let (_, bytes, writer) = try await unnamedWriter(track: track, binding: binding, theirs: [(1, 0, 1), (2, 2, 3), (3, 4, 5)])
-            await writer.close()
-            _ = await writer.attributeSpeakers()
+            let (_, bytes, pass, raw) = try await unnamedPass(track: track, binding: binding, theirs: [(1, 0, 1), (2, 2, 3), (3, 4, 5)])
+            _ = await pass.diarize(raw, evidence: .init(), outcomes: .init())
             let text = try #require(await bytes.replaced.last)
             #expect(text.contains("**Them 1** 00:00:00\nfar1\n\n**Them 2** 00:00:02\nfar2\n\n**Them 1** 00:00:04\nfar3\n"))
             #expect(text.contains("- Them 1: unknown\n- Them 2: unknown\n"))
-            #expect(await bytes.calls.suffix(2) == ["close", "replace"])
+            #expect(await bytes.calls == ["replace"])
         }
     }
 
-    @Test func savedSpeakersGiveEachRowItsPlaceAndAreReturnedAgainLater() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in
-                [EngineTurn(speaker: "3", start: 0, end: 2), EngineTurn(speaker: "5", start: 2, end: 4), EngineTurn(speaker: "3", start: 4, end: 6)]
+    @Test func savedSpeakersGiveEachRowItsPlace() async throws {
+        try await withPassTrack { track in
+            let binding = PassDiarizer(turns: { _ in
+                [CallDiarizer.Turn(speaker: 3, start: 0, end: 2), CallDiarizer.Turn(speaker: 5, start: 2, end: 4), CallDiarizer.Turn(speaker: 3, start: 4, end: 6)]
             })
-            let (logs, _, writer) = try await unnamedWriter(track: track, binding: binding, theirs: [(1, 0, 1), (2, 2, 3), (3, 4, 5)])
-            await writer.close()
-            #expect(await writer.attributeSpeakers()?.rows == [1: 1, 2: 2, 3: 1])
-            #expect(await writer.attributeSpeakers()?.rows == [1: 1, 2: 2, 3: 1])
+            let (logs, _, pass, raw) = try await unnamedPass(track: track, binding: binding, theirs: [(1, 0, 1), (2, 2, 3), (3, 4, 5)])
+            #expect(await pass.diarize(raw, evidence: .init(), outcomes: .init())?.far.rows == [1: 1, 2: 2, 3: 1])
             #expect(logs.all.filter { $0.message.hasPrefix("remote speakers model=") }.count == 1)
         }
     }
 
     @Test func unsavedSpeakersAreNotReturned() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in [EngineTurn(speaker: "0", start: 0, end: 2), EngineTurn(speaker: "1", start: 2, end: 4)] })
-            let (_, _, writer) = try await unnamedWriter(track: track, binding: binding, entries: [far(1, 0, 1), far(2, 2, 3)],
+        try await withPassTrack { track in
+            let binding = PassDiarizer(turns: { _ in [CallDiarizer.Turn(speaker: 0, start: 0, end: 2), CallDiarizer.Turn(speaker: 1, start: 2, end: 4)] })
+            let (_, _, pass, raw) = try await unnamedPass(track: track, binding: binding, entries: [far(1, 0, 1), far(2, 2, 3)],
                                                          bytes: PassBytes(failingReplaces: 1))
-            await writer.close()
-            #expect(await writer.attributeSpeakers() == nil)
-            #expect(await writer.attributeSpeakers() == nil)
+            #expect(await pass.diarize(raw, evidence: .init(), outcomes: .init()) == nil)
         }
     }
 
     @Test func aLoneRemoteSpeakerStaysPlainThem() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in [EngineTurn(speaker: "0", start: 0, end: 6)] })
-            let (_, bytes, writer) = try await unnamedWriter(track: track, binding: binding, theirs: [(1, 0, 1), (2, 2, 3)])
-            await writer.close()
-            _ = await writer.attributeSpeakers()
+        try await withPassTrack { track in
+            let binding = PassDiarizer(turns: { _ in [CallDiarizer.Turn(speaker: 0, start: 0, end: 6)] })
+            let (_, bytes, pass, raw) = try await unnamedPass(track: track, binding: binding, theirs: [(1, 0, 1), (2, 2, 3)])
+            _ = await pass.diarize(raw, evidence: .init(), outcomes: .init())
             let text = try #require(await bytes.replaced.last)
             #expect(text.contains("**Them** 00:00:00\nfar1\n\n**Them** 00:00:02\nfar2\n"))
             #expect(!text.contains("Them 1"))
@@ -195,45 +165,30 @@ struct AfterCallPassTests {
     }
 
     @Test func aFailedDiarizationKeepsPlainThemUnreplaced() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in throw PassFailure() }, vbx: { throw PassFailure() })
-            let (logs, bytes, writer) = try await unnamedWriter(track: track, binding: binding, theirs: [(1, 0, 1)])
-            await writer.close()
-            _ = await writer.attributeSpeakers()
-            #expect(await bytes.calls == ["write", "close"])
+        try await withPassTrack { track in
+            let binding = PassDiarizer(turns: { _ in throw PassFailure() })
+            let (logs, bytes, pass, raw) = try await unnamedPass(track: track, binding: binding, theirs: [(1, 0, 1)])
+            _ = await pass.diarize(raw, evidence: .init(), outcomes: .init())
+            #expect(await bytes.calls == [])
             #expect(logs.all.map(\.message).contains { $0.hasPrefix("remote speakers failed") })
         }
     }
 
-    @Test func theMicrophoneReplacementKeepsTheAttributedFarSide() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in [EngineTurn(speaker: "0", start: 0, end: 2), EngineTurn(speaker: "1", start: 2, end: 4)] })
-            let (_, bytes, writer) = try await unnamedWriter(track: track, binding: binding, theirs: [(1, 0, 1), (2, 2, 3)])
-            await writer.close()
-            _ = await writer.attributeSpeakers()
-            let state = CallState(status: .finished, entries: [], finalCount: 0)
-            try await writer.replaceMicrophone(in: state, with: [.init(id: 9, start: 1, end: 2, words: [.init("mine", start: 1, end: 2)], settledCount: 1)])
-            let text = try #require(await bytes.replaced.last)
-            #expect(text.contains("**Them 1** 00:00:00\nfar1\n\n**Me** 00:00:01\nmine\n\n**Them 2** 00:00:02\nfar2\n"))
-        }
-    }
-
-    @Test func closeKeepsTheMicrophoneAndEveryPieceOfALateSegmentMarked() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in [EngineTurn(speaker: "0", start: 0, end: 3), EngineTurn(speaker: "1", start: 3, end: 6)] })
+    @Test func thePassKeepsTheMicrophoneAndEveryPieceOfALateSegmentMarked() async throws {
+        try await withPassTrack { track in
+            let binding = PassDiarizer(turns: { _ in [CallDiarizer.Turn(speaker: 0, start: 0, end: 3), CallDiarizer.Turn(speaker: 1, start: 3, end: 6)] })
             let split = CallState.Entry(speaker: .theirs, text: .init(id: 2, start: 2, end: 6, words: [
                 .init("a", start: 2, end: 3), .init("b", start: 4, end: 5),
             ], settledCount: 2), writtenLater: true)
             let entries = [far(1, 0, 1, later: true), mine(10, 1, 1.5), split]
-            let (_, bytes, writer) = try await unnamedWriter(track: track, binding: binding, entries: entries)
-            await writer.close()
-            let returned = try #require(await writer.attributeSpeakers())
-            #expect(returned.far.map(\.settled) == ["far1", "a", "b"])
-            #expect(returned.far.map(\.start) == [0, 2, 4])
-            #expect(returned.far.map(\.filledInLater) == [true, true, true])
-            #expect(returned.speakers.map(\.state) == ["diarized", "diarized"])
-            let ids = returned.speakers.map(\.id)
-            #expect(returned.far.map(\.speaker) == [ids.first, ids.first, ids.last])
+            let (_, bytes, pass, raw) = try await unnamedPass(track: track, binding: binding, entries: entries)
+            let returned = try #require(await pass.diarize(raw, evidence: .init(), outcomes: .init()))
+            #expect(returned.far.far.map(\.settled) == ["far1", "a", "b"])
+            #expect(returned.far.far.map(\.start) == [0, 2, 4])
+            #expect(returned.far.far.map(\.filledInLater) == [true, true, true])
+            #expect(returned.far.speakers.map(\.state) == ["diarized", "diarized"])
+            let ids = returned.far.speakers.map(\.id)
+            #expect(returned.far.far.map(\.speaker) == [ids.first, ids.first, ids.last])
             let text = try #require(await bytes.replaced.last)
             #expect(text.contains("""
                 **Them 1** 00:00:00 (filled in later)
@@ -253,30 +208,31 @@ struct AfterCallPassTests {
     }
 
     @Test func aFailedSaveKeepsPlainThemForLaterReplacements() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in [EngineTurn(speaker: "0", start: 0, end: 2), EngineTurn(speaker: "1", start: 2, end: 4)] })
+        try await withPassTrack { track in
+            let binding = PassDiarizer(turns: { _ in [CallDiarizer.Turn(speaker: 0, start: 0, end: 2), CallDiarizer.Turn(speaker: 1, start: 2, end: 4)] })
             let bytes = PassBytes(failingReplaces: 1)
-            let (logs, _, writer) = try await unnamedWriter(track: track, binding: binding, entries: [far(1, 0, 1), far(2, 2, 3)], bytes: bytes)
-            await writer.close()
-            _ = await writer.attributeSpeakers()
-            #expect(await bytes.calls == ["write", "close", "replace"])
+            let (logs, _, pass, raw) = try await unnamedPass(track: track, binding: binding, entries: [far(1, 0, 1), far(2, 2, 3)], bytes: bytes)
+            let attributed = await pass.diarize(raw, evidence: .init(), outcomes: .init())
+            #expect(await bytes.calls == ["replace"])
             #expect(await bytes.replaced.isEmpty)
             #expect(logs.all.map(\.message).contains { $0.hasPrefix("remote speakers not saved") })
+            let names = RecordingNames()
             let state = CallState(status: .finished, entries: .init(tail: [far(1, 0, 1), far(2, 2, 3)]), finalCount: 2)
-            try await writer.replaceMicrophone(in: state, with: [])
+            let replacement = Transcript.microphoneReplacement(in: state, far: attributed?.far, names: names.snapshot(), heard: [])
+            let writer = WritingTranscript(file: bytes, format: TranscriptFormat(), names: names, origin: testTranscriptOrigin, sink: PassLog(entries: Values<LogEntry>()))
+            try await writer.replaceWhole(replacement.segments, speakers: replacement.speakers, outcomes: .init())
             let text = try #require(await bytes.replaced.last)
             #expect(text.contains("**Them** 00:00:00\nfar1\n\n**Them** 00:00:02\nfar2\n"))
         }
     }
 
     @Test func aFailedRenderingReplacesNothing() async throws {
-        try await withCallTrack { track in
-            let binding = PassBinding(nemotron: { _ in [EngineTurn(speaker: "0", start: 0, end: 2), EngineTurn(speaker: "1", start: 2, end: 4)] })
-            let (logs, bytes, writer) = try await unnamedWriter(track: track, binding: binding, entries: [far(1, 0, 1), far(2, 2, 3)],
+        try await withPassTrack { track in
+            let binding = PassDiarizer(turns: { _ in [CallDiarizer.Turn(speaker: 0, start: 0, end: 2), CallDiarizer.Turn(speaker: 1, start: 2, end: 4)] })
+            let (logs, bytes, pass, raw) = try await unnamedPass(track: track, binding: binding, entries: [far(1, 0, 1), far(2, 2, 3)],
                                                                 format: WholeFailingFormat())
-            await writer.close()
-            _ = await writer.attributeSpeakers()
-            #expect(await bytes.calls == ["write", "close"])
+            _ = await pass.diarize(raw, evidence: .init(), outcomes: .init())
+            #expect(await bytes.calls == [])
             #expect(logs.all.map(\.message).contains { $0.hasPrefix("remote speakers not saved") })
         }
     }
@@ -291,45 +247,51 @@ struct AfterCallPassTests {
               writtenLater: false)
     }
 
-    private func unnamedWriter(track: URL, binding: PassBinding, theirs: [(id: Int, start: Double, end: Double)])
-        async throws -> (Values<LogEntry>, PassBytes, WritingTranscript) {
-        try await unnamedWriter(track: track, binding: binding, entries: theirs.map { far($0.id, $0.start, $0.end) })
+    private func unnamedPass(track: URL, binding: PassDiarizer, theirs: [(id: Int, start: Double, end: Double)])
+        async throws -> (Values<LogEntry>, PassBytes, AfterCallPass, CallState) {
+        try await unnamedPass(track: track, binding: binding, entries: theirs.map { far($0.id, $0.start, $0.end) })
     }
 
-    private func unnamedWriter(track: URL, binding: PassBinding, entries: [CallState.Entry],
+    private func unnamedPass(track: URL, binding: PassDiarizer, entries: [CallState.Entry],
                                format: any TranscriptRenderer = TranscriptFormat(), bytes: PassBytes = PassBytes())
-        async throws -> (Values<LogEntry>, PassBytes, WritingTranscript) {
-        let names = LiveNameBoard()
-        names.callTrack(track)
+        async throws -> (Values<LogEntry>, PassBytes, AfterCallPass, CallState) {
+        let names = RecordingNames()
         let logs = Values<LogEntry>()
-        let writer = WritingTranscript(file: bytes, format: format, names: names,
-                                       diarizer: CallDiarizer(binding: binding), sink: PassLog(entries: logs))
-        try await writer.write(CallState(status: .finished, entries: .init(tail: entries), finalCount: entries.count))
-        return (logs, bytes, writer)
+        let writer = WritingTranscript(file: bytes, format: format, names: names, origin: testTranscriptOrigin, sink: PassLog(entries: logs))
+        let pass = AfterCallPass(writer: writer, track: track, names: names, diarizer: binding, sink: PassLog(entries: logs))
+        let state = CallState(status: .finished, entries: .init(tail: entries), finalCount: entries.count)
+        return (logs, bytes, pass, state)
     }
 
     /// Anna and Boris take turns for four seconds each, as Zoom showed and the diarizer finds.
-    private func zoomWriter(track: URL, binding: PassBinding, given: [Int: String] = [:],
+    private func zoomPass(track: URL, binding: PassDiarizer, given: [Int: String] = [:],
                             format: any TranscriptRenderer = TranscriptFormat(), bytes: PassBytes = PassBytes(),
-                            names: LiveNameBoard = LiveNameBoard()) async throws -> (Values<LogEntry>, PassBytes, WritingTranscript) {
-        names.record(roster: ["Anna", "Boris"], spoken: [("Anna", 0, 4), ("Boris", 4, 8), ("Anna", 8, 12), ("Boris", 12, 16)], through: 30)
-        names.callTrack(track)
-        names.give(given)
+                            names: RecordingNames = RecordingNames()) async throws -> (Values<LogEntry>, PassBytes, AfterCallPass, CallState, CallNamesState) {
+        let evidence = liveNames(given, roster: ["Anna", "Boris"], spoken: [
+            .init(name: "Anna", start: 0, end: 4), .init(name: "Boris", start: 4, end: 8),
+            .init(name: "Anna", start: 8, end: 12), .init(name: "Boris", start: 12, end: 16),
+        ], through: 30)
+        names.published(evidence)
         let logs = Values<LogEntry>()
-        let writer = WritingTranscript(file: bytes, format: format, names: names,
-                                       diarizer: CallDiarizer(binding: binding), sink: PassLog(entries: logs))
+        let writer = WritingTranscript(file: bytes, format: format, names: names, origin: testTranscriptOrigin, sink: PassLog(entries: logs))
+        let pass = AfterCallPass(writer: writer, track: track, names: names, diarizer: binding, sink: PassLog(entries: logs))
         let entries = [far(1, 0, 3), far(2, 4, 7), far(3, 8, 11)]
-        try await writer.write(CallState(status: .finished, entries: .init(tail: entries), finalCount: entries.count))
-        return (logs, bytes, writer)
+        let state = CallState(status: .finished, entries: .init(tail: entries), finalCount: entries.count)
+        return (logs, bytes, pass, state, evidence)
     }
 }
 
-private struct PassBinding: DiarizationBinding {
-    var nemotron: @Sendable ([Float]) async throws -> [EngineTurn]
-    var vbx: @Sendable () async throws -> [EngineTurn] = { [] }
-    var nemotronSlots: Int { 8 }
-    func loadNemotron() async throws -> @Sendable ([Float]) async throws -> [EngineTurn] { nemotron }
-    func vbx(_ samples: [Float], speakers: Int?) async throws -> [EngineTurn] { try await vbx() }
+private struct PassDiarizer: TranscriptDiarizer {
+    let turns: @Sendable (URL) async throws -> [CallDiarizer.Turn]
+    func prepare() {}
+    func diarize(_ track: URL, speakers: Int?) async throws -> CallDiarizer.Diarization {
+        #expect(speakers == nil)
+        return .init(model: .nemotron, turns: try await turns(track))
+    }
+}
+
+private func withPassTrack(_ body: (URL) async throws -> Void) async rethrows {
+    try await body(URL(fileURLWithPath: "/call.caf"))
 }
 
 private struct PassFailure: Error {}
@@ -342,10 +304,10 @@ private struct PassLog: LogSink {
 /// The real format for live saves; every whole rendering fails.
 private struct WholeFailingFormat: TranscriptRenderer {
     var live = TranscriptFormat()
-    mutating func render(count: Int, finalCount: Int, speakers: [TranscriptFormat.Speaker], segment: (Int) -> TranscriptFormat.Segment) throws -> TranscriptFormat.Rendering {
-        try live.render(count: count, finalCount: finalCount, speakers: speakers, segment: segment)
+    mutating func render(count: Int, finalCount: Int, speakers: [TranscriptFormat.Speaker], origin: TranscriptFormat.Origin?, segment: (Int) -> TranscriptFormat.Segment) throws -> TranscriptFormat.Rendering {
+        try live.render(count: count, finalCount: finalCount, speakers: speakers, origin: origin, segment: segment)
     }
-    func renderWhole(_ segments: [TranscriptFormat.Segment], speakers: [TranscriptFormat.Speaker]) throws -> TranscriptFormat.Rendering {
+    func renderWhole(_ segments: [TranscriptFormat.Segment], speakers: [TranscriptFormat.Speaker], origin: TranscriptFormat.Origin?) throws -> TranscriptFormat.Rendering {
         throw TranscriptFormat.Failure.invalidStart
     }
 }

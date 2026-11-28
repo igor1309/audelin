@@ -10,22 +10,6 @@ import Testing
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct FolderMoveWiringTests {
-    @Test func singleRootPreparationExcludesTheDestinationIncludingItsSymlink() async throws {
-        try await withComposeFolder { root in
-            let source = root.appendingPathComponent("source"), alias = root.appendingPathComponent("alias")
-            let id = "1970.01.01-0000"
-            do {
-                try FileManager.default.createDirectory(at: source.appendingPathComponent(id), withIntermediateDirectories: true)
-                try Data([1, 2, 3]).write(to: source.appendingPathComponent(id + "/audio"))
-                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: source)
-            }
-            let calls = ComposeCalls(disk: Calls(folder: source, timeZone: .gmt, duration: { _ in 0 }, transcript: { _ in [] }, disk: .system))
-            #expect(try await calls.prepareMove(to: source).isEmpty)
-            #expect(try await calls.prepareMove(to: alias).isEmpty)
-            #expect(try await calls.prepareMove(to: root) == [.init(id: id, title: "", bytes: 3)])
-        }
-    }
-
     @Test func settingsMapsConfirmationProgressFailureAndRefusal() {
         var state = RecordingsState(callsFolder: URL(fileURLWithPath: "/old"))
         let text = MoveText(title: "Confirm title", body: "52 calls · 135 MB", detail: "31 of 52 · 100 MB of 135 MB", moved: "31 of 52")
@@ -91,10 +75,12 @@ struct FolderMoveWiringTests {
     @Test func composedMoveHoldsAStartUntilReleaseAndRefreshesTheList() async throws {
         try await withComposition { rig in
             let spy = CallsMoveSpy()
-            let inputs = makeRecordings(handler: .init(calls: spy,
-                reserve: { await rig.menu.reserveCallsFolder() },
-                release: { await rig.menu.releaseCallsFolder() }, storeFolder: { await spy.store($0) }, describe: russianSettings.callsFailure),
+            let claim = MoveFolderClaim(storage: callsStorage(folder: rig.root, timeZone: .gmt, trash: { _ in }))
+            let inputs = makeRecordings(handler: .init(calls: spy, split: UnexpectedSplit(), transcriptAgain: UnexpectedTranscriptAgain(), reserve: claim.take, release: claim.release,
+                storeFolder: { await spy.store($0) }, describe: russianSettings.callsFailure),
                 text: russianSettingsText, initial: .init(callsFolder: rig.root))
+            let hold = subscribeMoveHold({ inputs.state().callsFolderAvailable }, to: { await rig.menu.callsFolderMoving($0) })
+            defer { hold.cancel() }
             let calls = AudelinCalls(inputs: inputs, timeZone: .gmt, now: Date.init, recordingState: { rig.menu.state },
                                     location: { _ in rig.root }, openFolder: { _ in true }, present: {})
             rig.menu.installCalls(calls)
@@ -107,8 +93,7 @@ struct FolderMoveWiringTests {
             await spy.waitForMove()
             #expect(await spy.moved == ["A"])
             #expect(!inputs.state().callsFolderAvailable)
-            let reserved = try await rig.state { $0.storageReserved && $0.missing.contains(.callsFolder) }
-            #expect(reserved.phase == .idle)
+            #expect(try await idleOnceMoving(rig))
             await rig.menu.perform(.start)
             let held = try await rig.state { $0.pendingStart == .hand }
             #expect(held.phase == .idle)
@@ -133,10 +118,12 @@ struct FolderMoveWiringTests {
     @Test func aFailedMoveReleasesTheHeldStartKeepsTheSettingAndRetriesTheRest() async throws {
         try await withComposition { rig in
             let spy = CallsMoveSpy()
-            let inputs = makeRecordings(handler: .init(calls: spy,
-                reserve: { await rig.menu.reserveCallsFolder() },
-                release: { await rig.menu.releaseCallsFolder() }, storeFolder: { await spy.store($0) }, describe: russianSettings.callsFailure),
+            let claim = MoveFolderClaim(storage: callsStorage(folder: rig.root, timeZone: .gmt, trash: { _ in }))
+            let inputs = makeRecordings(handler: .init(calls: spy, split: UnexpectedSplit(), transcriptAgain: UnexpectedTranscriptAgain(), reserve: claim.take, release: claim.release,
+                storeFolder: { await spy.store($0) }, describe: russianSettings.callsFailure),
                 text: russianSettingsText, initial: .init(callsFolder: rig.root))
+            let hold = subscribeMoveHold({ inputs.state().callsFolderAvailable }, to: { await rig.menu.callsFolderMoving($0) })
+            defer { hold.cancel() }
             let calls = AudelinCalls(inputs: inputs, timeZone: .gmt, now: Date.init, recordingState: { rig.menu.state },
                                     location: { _ in rig.root }, openFolder: { _ in true }, present: {})
             rig.menu.installCalls(calls)
@@ -147,6 +134,7 @@ struct FolderMoveWiringTests {
             await spy.waitForMove()
             await spy.completeMove()
             await spy.waitForMove()
+            #expect(try await idleOnceMoving(rig))
             await rig.menu.perform(.start)
             _ = try await rig.state { $0.pendingStart == .hand }
             await spy.failMove()
@@ -282,8 +270,16 @@ private actor CallsMoveSpy: RecordingsCalls {
     func list() -> [RecordedCall] { listings += 1; return [.init(id: "fresh", title: "Fresh", start: .distantPast, duration: nil)] }
     func rename(id: String, title: String) { Issue.record("Unexpected rename") }
     func delete(id: String) { Issue.record("Unexpected delete") }
+    func restorePreviousTranscript(id: String) { Issue.record("Unexpected restore") }
+    func merge(ids: [String]) -> String { Issue.record("Unexpected merge"); return "" }
+    func setTags(id: String, tags: [String]) { Issue.record("Unexpected tags write") }
 }
 
 private struct MoveFailure: LocalizedError { var errorDescription: String? { "disk" } }
 
 @Sendable private func russianSettingsText() -> SettingsText { SettingsText(language: .russian) }
+
+/// Waits until Recording hears the move and says whether it is idle then.
+@MainActor private func idleOnceMoving(_ rig: ComposeFixture) async throws -> Bool {
+    try await rig.state { $0.folderMoving }.phase == .idle
+}

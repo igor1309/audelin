@@ -13,7 +13,7 @@ import Testing
         #expect(format.payloads == [.init(stage: .retrying, warning: false)])
     }
     @Test(arguments: [SummariesState.Call.Stage.failed, .interrupted]) func aRetryDeliversRetry(stage: SummariesState.Call.Stage) {
-        assert(make(stage), .retry("call"), delivers: .retry(makeJob()))
+        assert(make(stage), .retry("call"), delivers: .readInput(makeJob()))
     }
     @Test(arguments: [SummariesState.Call.Stage.succeeded, .unavailable, .pending, .noting, .observed, .retrying])
     func aRetryOfACallNotFailedOrInterruptedChangesNothing(stage: SummariesState.Call.Stage) {
@@ -24,11 +24,11 @@ import Testing
     func aRetryOfACallNotFailedOrInterruptedDeliversNothing(stage: SummariesState.Call.Stage) {
         assert(make(stage), .retry("call"), delivers: nil)
     }
-    @Test(arguments: [(SummariesState.Lifecycle.accepting, false), (.draining, true), (.ended, true)])
+    @Test(arguments: [(SummariesState.Lifecycle.accepting, false), (.draining, true), (.settled, true)])
     func aRetryWithoutDispatchOrAfterShutdownChangesNothing(lifecycle: SummariesState.Lifecycle, dispatch: Bool) {
         assert(make(.failed, lifecycle: lifecycle, dispatch: dispatch), .retry("call"))
     }
-    @Test(arguments: [(SummariesState.Lifecycle.accepting, false), (.draining, true), (.ended, true)])
+    @Test(arguments: [(SummariesState.Lifecycle.accepting, false), (.draining, true), (.settled, true)])
     func aRetryWithoutDispatchOrAfterShutdownDeliversNothing(lifecycle: SummariesState.Lifecycle, dispatch: Bool) {
         assert(make(.failed, lifecycle: lifecycle, dispatch: dispatch), .retry("call"), delivers: nil)
     }
@@ -58,7 +58,7 @@ import Testing
     }
     @Test(arguments: [SummariesState.Call.Stage.failed, .interrupted]) func aFailedRetryRestoresTheStageAndMarksIt(stage: SummariesState.Call.Stage) {
         assert(makeRetrying(from: stage), .retryFailed("call")) {
-            $0.calls["call"]?.stage = stage; $0.calls["call"]?.retryFailed = true; $0.calls["call"]?.status = "\(stage):false"
+            $0.calls["call"]?.stage = stage; $0.calls["call"]?.retryFailed = true; $0.calls["call"]?.retryable = true; $0.calls["call"]?.status = "\(stage):false"
         }
         #expect(format.payloads == [.init(stage: stage, warning: false)])
     }
@@ -75,14 +75,31 @@ import Testing
         assert(make(.failed), event, delivers: nil)
     }
 
-    @Test(arguments: [SummariesState.Call.Stage.succeeded, .failed, .interrupted, .unavailable])
+    @Test(arguments: [SummariesState.Call.Stage.succeeded, .failed, .interrupted, .unavailable, .waiting])
     func forgettingASettledCallDropsIt(stage: SummariesState.Call.Stage) {
         assert(make(stage), .forget("call")) { $0.calls["call"] = nil }
         #expect(format.payloads.isEmpty)
     }
-    @Test(arguments: [SummariesState.Call.Stage.succeeded, .failed, .interrupted, .unavailable])
+    @Test(arguments: [SummariesState.Call.Stage.succeeded, .failed, .interrupted, .unavailable, .waiting])
     func forgettingASettledCallDeliversNothing(stage: SummariesState.Call.Stage) {
         assert(make(stage), .forget("call"), delivers: nil)
+    }
+    @Test(arguments: [SummariesState.Call.Stage.succeeded, .failed, .interrupted, .unavailable, .waiting])
+    func S15_droppingAMergedPartsSettledCallDropsIt(stage: SummariesState.Call.Stage) {
+        assert(make(stage), .drop("call")) { $0.calls["call"] = nil }
+        #expect(format.payloads.isEmpty)
+    }
+    @Test(arguments: [SummariesState.Call.Stage.succeeded, .waiting])
+    func S15_droppingAMergedPartsSettledCallDeliversNothing(stage: SummariesState.Call.Stage) {
+        assert(make(stage), .drop("call"), delivers: nil)
+    }
+    @Test(arguments: [SummariesState.Call.Stage.recovering, .preparing, .claiming, .starting, .noting, .saving, .retrying, .observed])
+    func droppingARunningCallChangesNothing(stage: SummariesState.Call.Stage) {
+        assert(make(stage), .drop("call"))
+        assert(make(stage), .drop("call"), delivers: nil)
+    }
+    @Test func droppingAnUnknownCallChangesNothing() {
+        assert(make(.succeeded), .drop("other"))
     }
     @Test(arguments: [SummariesState.Call.Stage.recovering, .preparing, .claiming, .pending, .starting, .noting, .saving, .retrying, .observed])
     func forgettingAnUnsettledCallChangesNothing(stage: SummariesState.Call.Stage) {
@@ -103,11 +120,11 @@ import Testing
     private func assert(_ state: SummariesState, _ event: SummariesEvent, changes: (inout SummariesState) -> Void = { _ in },
                         sourceLocation: SourceLocation = #_sourceLocation) {
         var expected = state; changes(&expected)
-        #expect(SummariesReducer(format: format.call).reduce(state, event).0 == expected, sourceLocation: sourceLocation)
+        #expect(SummariesReducer(format: format.call, badge: { _ in .none }).reduce(state, event).0 == expected, sourceLocation: sourceLocation)
     }
     private func assert(_ state: SummariesState, _ event: SummariesEvent, delivers effect: SummariesEffect?,
                         sourceLocation: SourceLocation = #_sourceLocation) {
-        #expect(SummariesReducer(format: format.call).reduce(state, event).1 == effect, sourceLocation: sourceLocation)
+        #expect(SummariesReducer(format: format.call, badge: { _ in .none }).reduce(state, event).1 == effect, sourceLocation: sourceLocation)
     }
 }
 
@@ -128,8 +145,8 @@ import Testing
         #expect(event == .retryFailed("call") && storage.payloads.isEmpty)
     }
     @Test func retryDoesNothingElse() async {
-        let preparation = PreparationSpy(job: nil), claims = ClaimsSpy(), starts = StartsSpy(), storage = StorageSpy(), generation = GenerationsSpy()
-        _ = await SummariesEffectHandler(preparation: preparation, claims: claims, records: RecordsSpy(), starts: starts,
+        let preparation = PreparationSpy(), claims = ClaimsSpy(), starts = StartsSpy(), storage = StorageSpy(), generation = GenerationsSpy()
+        _ = await SummariesEffectHandler(keeping: { true }, templates: TemplatesSpy(), preparation: preparation, claims: claims, records: RecordsSpy(), starts: starts,
                                          storage: storage, generation: generation).handle(.retry(makeJob()))
         #expect(preparation.payloads.isEmpty && claims.payloads.isEmpty && starts.payloads.isEmpty
                 && storage.payloads.isEmpty && generation.payloads.isEmpty)
@@ -141,7 +158,7 @@ import Testing
         #expect(!records.payloads.contains("retry:job"))
     }
     private func makeSUT(_ records: RecordsSpy, _ storage: StorageSpy = StorageSpy()) -> SummariesEffectHandler {
-        .init(preparation: PreparationSpy(job: nil), claims: ClaimsSpy(), records: records, starts: StartsSpy(),
+        .init(keeping: { true }, templates: TemplatesSpy(), preparation: PreparationSpy(), claims: ClaimsSpy(), records: records, starts: StartsSpy(),
               storage: storage, generation: GenerationsSpy())
     }
 }

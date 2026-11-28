@@ -11,7 +11,7 @@ struct CallsToolbarTests {
         let sut = CallsToolbar(identifier: "test", splitView: split.splitView, title: "Звонки", text: .init(language: .russian), act: { _ in })
 
         #expect(sut.toolbarDefaultItemIdentifiers(sut.toolbar)
-                == [CallsToolbar.titleItem, .flexibleSpace, CallsToolbar.actionsItem, CallsToolbar.deleteItem, CallsToolbar.separatorItem, .flexibleSpace, CallsToolbar.copyItem])
+                == [CallsToolbar.titleItem, .flexibleSpace, CallsToolbar.actionsItem, CallsToolbar.deleteItem, CallsToolbar.separatorItem, .flexibleSpace, CallsToolbar.copyItem, CallsToolbar.notesItem])
         let separator = try #require(item(sut, CallsToolbar.separatorItem) as? NSTrackingSeparatorToolbarItem)
         #expect(separator.splitView === split.splitView)
         #expect(separator.dividerIndex == 0)
@@ -30,7 +30,7 @@ struct CallsToolbarTests {
         let sut = makeSUT()
 
         #expect(sut.toolbarDefaultItemIdentifiers(sut.toolbar)
-                == [CallsToolbar.actionsItem, CallsToolbar.deleteItem, .flexibleSpace, CallsToolbar.copyItem])
+                == [CallsToolbar.actionsItem, CallsToolbar.deleteItem, .flexibleSpace, CallsToolbar.copyItem, CallsToolbar.notesItem])
     }
 
     @Test func eachButtonNamesItselfInItsTooltipAndReportsItsAction() throws {
@@ -103,6 +103,62 @@ struct CallsToolbarTests {
         while !shows(CallsToolbar.copySymbol) { await Task.yield() }
     }
 
+    @Test func onlyAToolbarGivenMergeHasTheMergeButtonBeforeTheActions() {
+        let merging = CallsToolbar(identifier: "test", text: .init(language: .russian), act: { _ in }, merge: {})
+
+        #expect(!makeSUT().toolbarDefaultItemIdentifiers(makeSUT().toolbar).contains(CallsToolbar.mergeItem))
+        #expect(merging.toolbarDefaultItemIdentifiers(merging.toolbar)
+                == [CallsToolbar.mergeItem, CallsToolbar.actionsItem, CallsToolbar.deleteItem, .flexibleSpace, CallsToolbar.copyItem, CallsToolbar.notesItem])
+    }
+
+    @Test func theMergeButtonReportsItsActionAndNamesWhatItDoes() throws {
+        var merges = 0
+        let sut = CallsToolbar(identifier: "test", text: .init(language: .russian), act: { _ in }, merge: { merges += 1 })
+        let merge = try #require(item(sut, CallsToolbar.mergeItem))
+
+        sut.show(.init(call: false, copy: false, merge: true))
+        #expect(merge.isEnabled)
+        #expect(merge.toolTip == "Объединить звонки…")
+        let button = try #require(merge.view as? NSButton)
+        #expect(button.isEnabled && button.accessibilityIdentifier() == "calls.merge")
+        #expect(button.accessibilityLabel() == "Объединить звонки…")
+        button.performClick(nil)
+        #expect(merges == 1)
+        sut.show(.init(call: false, copy: false, merge: true, merging: true))
+        #expect(merge.toolTip == "Отменить")
+        sut.retitle(text: .init(language: .english))
+        #expect(merge.toolTip == "Cancel")
+        sut.show(.init(call: false, copy: false, merge: false))
+        #expect(!merge.isEnabled && !button.isEnabled)
+        _ = (merge.target as? NSObject)?.perform(merge.action, with: merge)
+        #expect(merges == 2)
+    }
+
+    @Test func splitFollowsMergeAndReportsWhyItCannotAct() throws {
+        var splits = 0
+        let sut = CallsToolbar(identifier: "split", text: .init(language: .russian), act: { _ in }, merge: {},
+                               split: { splits += 1 })
+        #expect(Array(sut.toolbarDefaultItemIdentifiers(sut.toolbar).prefix(2)) == [CallsToolbar.mergeItem, CallsToolbar.splitItem])
+        #expect(item(makeSUT(), CallsToolbar.splitItem) == nil)
+        let splitItem = try #require(item(sut, CallsToolbar.splitItem))
+        let button = try #require(splitItem.view as? NSButton)
+        let reason = SplitCallPreviews.unavailable.unavailableReason
+        sut.show(.init(call: true, copy: true, split: .unavailable(reason)))
+        #expect(!sut.validateToolbarItem(splitItem) && !button.isEnabled)
+        #expect(button.accessibilityIdentifier() == "calls.split")
+        #expect(button.accessibilityLabel() == "Разделить звонок…")
+        #expect(button.accessibilityHelp() == reason)
+        #expect(splitItem.toolTip == reason)
+        _ = (splitItem.target as? NSObject)?.perform(splitItem.action, with: splitItem)
+        #expect(splits == 0)
+
+        sut.show(.init(call: true, copy: true, split: .available))
+        sut.retitle(text: .init(language: .english))
+        #expect(button.isEnabled && button.toolTip == "Split call…")
+        button.performClick(nil)
+        #expect(splits == 1)
+    }
+
     private func makeSUT(act: @escaping (SummaryPreviewEvent) -> Void = { _ in }) -> CallsToolbar {
         CallsToolbar(identifier: "test", text: .init(language: .russian), act: act)
     }
@@ -116,4 +172,21 @@ struct CallsToolbarTests {
         return [try #require(item(sut, CallsToolbar.copyItem))] + group.subitems + [try #require(item(sut, CallsToolbar.deleteItem))]
     }
 
+}
+
+extension CallsToolbarTests {
+    @Test func theNativeTemplateMenuFollowsCopyAndReceivesTheSuppliedItems() throws {
+        let sut = CallsToolbar(identifier: "templates", text: .init(language: .russian), act: { _ in })
+        let state = SummaryPreviewState(title: "call", date: "date", duration: "1:00", notes: .markdown("notes", made: nil),
+                                         menu: .init(section: "СДЕЛАТЬ ЗАНОВО", templates: [.init(id: "Default", name: "Default", enabled: true)], keeping: true))
+        sut.show(callActions(state))
+        let order = sut.toolbarDefaultItemIdentifiers(sut.toolbar)
+        #expect(Array(order.suffix(2)) == [CallsToolbar.copyItem, CallsToolbar.notesItem])
+        let item = try #require(sut.toolbar(sut.toolbar, itemForItemIdentifier: CallsToolbar.notesItem, willBeInsertedIntoToolbar: true))
+        let button = try #require(item.view as? NotesMenuControl)
+        #expect(button.isEnabled)
+        #expect(button.templateMenu.items.map(\.title) == ["СДЕЛАТЬ ЗАНОВО", "Default", "", "Сохранять прежние итоги"])
+        sut.show(callActions(nil))
+        #expect(!button.isEnabled)
+    }
 }

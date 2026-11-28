@@ -11,18 +11,24 @@ import LiveText
 import ParakeetRecognizer
 
 func makeRealBoundary() async -> ComposerBoundary {
-    let access = await makeCallAudioAccess()
+    let sink = SystemLogSink()
+    let access = await makeCallAudioAccess(sink: sink)
     let recognizers = RealRecognizerSource(log: SystemLogSink())
+    let build = TranscriptBuild(version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
+        build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown", mine: "Parakeet v3", theirs: "Parakeet v3")
+    let diarizer = CallDiarizer(binding: FluidDiarizationBinding())
     return ComposerBoundary(
+        transcriptBuild: build,
         capturePersistence: .recorded,
         microphone: RealMicrophone(), callAudio: RealCallAudio(), recognizers: recognizers,
         processes: RealProcessSource(), access: RealCallAudioAccess(policy: access),
-        microphonePermission: SystemMicrophonePermission(), capacity: DiskCapacity(), time: RealClock(), log: SystemLogSink(), intervals: .systemIntervals,
+        microphonePermission: SystemMicrophonePermission(), capacity: DiskCapacity(), time: RealClock(), log: sink, intervals: .systemIntervals,
         recordings: FileRecordingStorage(), trash: ComposerBoundary.systemTrash, bleedCleaning: LocalVqeCleaning(makeManager: { try await LocalVqeManager() }, process: { manager, microphone, call in
             try await manager.process(micURL: microphone, referenceURL: call)
         }), bleedHearing: CleanupHearing(recognizers: recognizers),
-        transcripts: FileTranscriptStorage(diarizer: CallDiarizer(binding: FluidDiarizationBinding())),
-        browser: openBrowserChannel
+        diarizer: diarizer, transcripts: FileTranscriptStorage(diarizer: diarizer),
+        browser: openBrowserChannel,
+        accountName: { NSFullUserName() }
     )
 }
 
@@ -78,12 +84,28 @@ struct SystemMicrophonePermission: MicrophonePermission {
     func authorized() -> Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
     func request() async { _ = await AVCaptureDevice.requestAccess(for: .audio) }
 }
+/// The free space on a folder's volume. The capacity for important usage counts space the
+/// system can purge, but a process outside a user session, such as a CI runner, can read it
+/// as zero on a volume with space; the volume's plain free space is read then.
 struct DiskCapacity: FolderCapacity {
+    /// A folder's volume's free space for important usage and its plain free space; nil when unreadable.
+    typealias Space = (important: Int64?, plain: Int?)
+    let read: @Sendable (URL) -> Space?
+
+    init(read: @escaping @Sendable (URL) -> Space? = DiskCapacity.system) { self.read = read }
+
+    static let system: @Sendable (URL) -> Space? = { folder in
+        (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]))
+            .map { ($0.volumeAvailableCapacityForImportantUsage, $0.volumeAvailableCapacity) }
+    }
+
     func available(at folder: URL) -> Int64? {
-        try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-            .volumeAvailableCapacityForImportantUsage
+        guard let space = read(folder) else { return nil }
+        if let important = space.important, important > 0 { return important }
+        return space.plain.map(Int64.init) ?? space.important
     }
 }
+
 
 struct RealProcessSource: CallProcessSource {
     private let binding = CoreAudioBinding(native: .system)

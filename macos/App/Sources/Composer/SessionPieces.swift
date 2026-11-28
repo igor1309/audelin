@@ -1,8 +1,10 @@
+import class LatestText.LatestText
 import class SavePacing.SavePacing
 import class CallAppProcesses.CallAppProcesses
 import CallFolder
 import Foundation
-import Session
+import class LiveText.RecognitionStream
+import Recording
 import TrackFile
 import TranscriptFile
 
@@ -28,45 +30,48 @@ actor SessionPieces: SessionModels, SessionFolder, SessionProcesses, SessionCall
 
     let news = AsyncStream<SessionEvent>.makeStream()
     nonisolated let transcriptFailures: TranscriptFailureReport
-    let cleanupRuns: CleanupRuns
-    let summaries: SummaryCallbacks
+    let transcriptOutput: AsyncStream<RecordingTranscript>.Continuation
+    let finalizationResources: FinalizationResources
     let folder: CallFolder
     let folderTitle: String?
     let processes: CallAppProcesses
     let boundary: ComposerBoundary
     let timeOrigin: Double
     var made: CallFolder.Made?
+    /// The names this recording's CallNames publishes, read by its transcript.
+    nonisolated let names = RecordingNames()
     var selections: [String: CaptureSelection] = [:]
     var sides: [SessionSide: Side]
-    var transcriptFile: (any SessionTranscriptFile)?
+    var transcriptFile: (any TranscriptWriter)?
     var writing: WritingReader?
-    private var readingOutput: NewestText?
-    private var readingSpeakers: AsyncStream<[Int: Int]>.Continuation?
+    private let readingOutput = SessionPieces.readingFeed()
+    private let readingSpeakers = AsyncStream<[Int: Int]>.makeStream()
     private var readingObservation: Task<Void, Never>?
 
-    // Register before Session begins so its first text state cannot be missed.
-    func readingText() -> (text: AsyncStream<CallState>, speakers: AsyncStream<[Int: Int]>) {
-
-        let output = NewestText()
-        readingOutput = output
-        let speakers = AsyncStream<[Int: Int]>.makeStream()
-        readingSpeakers = speakers.continuation
-        return (output.stream, speakers.stream)
+    /// A listening state replaces the panel's text; a state of another status adds to it.
+    static func readingFeed() -> LatestText<CallState> {
+        LatestText { $0.status == .listening }
     }
 
-    /// Ends the reading feed once the session has ended, whether or not its transcript opened.
-    func finishReading() {
+    // Session can finish these feeds even while the panel is attaching to them.
+    nonisolated var readingText: (text: AsyncStream<CallState>, speakers: AsyncStream<[Int: Int]>) {
+        (readingOutput.stream, readingSpeakers.stream)
+    }
 
-        readingOutput?.finish()
-        readingSpeakers?.finish()
+    /// Ends the events this session's pieces send it, so its forwarding finishes.
+    func release() { news.continuation.finish() }
+
+    func endReading() {
+        readingOutput.finish()
+        readingSpeakers.continuation.finish()
     }
 
     /// A long call's transcript is saved at most this often, and at once when its text stops.
     static let transcriptInterval: Duration = .seconds(5)
 
-    init(folder: CallFolder, folderTitle: String?, processes: CallAppProcesses, boundary: ComposerBoundary, cleanupRuns: CleanupRuns, summaries: SummaryCallbacks = .disabled) {
-        self.cleanupRuns = cleanupRuns
-        self.summaries = summaries
+    init(folder: CallFolder, folderTitle: String?, processes: CallAppProcesses, boundary: ComposerBoundary, transcriptOutput: AsyncStream<RecordingTranscript>.Continuation, finalizationResources: FinalizationResources) {
+        self.transcriptOutput = transcriptOutput
+        self.finalizationResources = finalizationResources
         self.folder = folder
         self.folderTitle = folderTitle
         self.processes = processes
@@ -88,7 +93,7 @@ actor SessionPieces: SessionModels, SessionFolder, SessionProcesses, SessionCall
 
         let made = try folder.make(title: folderTitle)
         self.made = made
-        return SessionCallFolder(id: made.url.path)
+        return SessionCallFolder(id: made.url.path, callID: made.id)
     }
 
     func select() async throws -> SessionProcessSelection {
@@ -125,24 +130,38 @@ actor SessionPieces: SessionModels, SessionFolder, SessionProcesses, SessionCall
     func openTranscript(in folder: SessionCallFolder) async throws {
 
         let made = try places(in: folder)
-        LiveNameBoard.shared.callTrack(made.callURL)
-        let file = try await boundary.transcripts.open(at: made.transcriptURL, sink: boundary.log)
-        transcriptFile = SummaryTranscript(base: file, folder: made.url, callbacks: summaries, cleanup: TranscriptCleanup(
+        let file = try await boundary.transcripts.open(at: made.transcriptURL, names: names, origin: .init(start: made.start, build: boundary.transcriptBuild), sink: boundary.log)
+        transcriptFile = file.writer
+        await finalizationResources.add(call: made.url.path, transcript: file, cleanup: TranscriptCleanup(
             recording: CleanupRecording(microphoneURL: made.microphoneURL, callURL: made.callURL),
             duration: { [microphone = sides[.microphone]!.audio, call = sides[.call]!.audio] in
                 max(microphone.capturedThrough, call.capturedThrough)
             }, cleaning: boundary.bleedCleaning, hearing: boundary.bleedHearing, sink: boundary.log
-        ), runs: cleanupRuns)
+        ), speakers: { [readingSpeakers] rows in readingSpeakers.continuation.yield(rows) }, finishReading: { [self] in
+            await self.endReading()
+            await self.names.finalizationEnded()
+        })
+        transcriptOutput.yield(.opened(call: made.url.path))
+    }
+
+    func saveTranscript(_ state: CallState) async throws {
+        guard let file = transcriptFile, let made else { return }
+        let end = boundary.intervals.begin("TranscriptWrite")
+        defer { end() }
+        do {
+            try await file.write(state)
+            transcriptOutput.yield(.wrote(call: made.url.path, state))
+        } catch {
+            transcriptOutput.yield(.writeFailed(call: made.url.path))
+            throw error
+        }
     }
 
     func closeTranscript() async throws {
-
-        defer { news.continuation.finish(); readingOutput?.finish(); readingSpeakers?.finish() }
+        defer { news.continuation.finish() }
         await transcriptFile?.close()
-        // The pass ran inside close; the reading model takes each row's speaker after the text.
-        if let places = await transcriptFile?.attributeSpeakers()?.rows, !places.isEmpty {
-            readingSpeakers?.yield(places)
-        }
+        guard let made, transcriptFile != nil else { return }
+        transcriptOutput.yield(.closed(call: made.url.path, names: names.snapshot()))
     }
 
     func start(enabled: Bool) async throws {
@@ -156,20 +175,18 @@ actor SessionPieces: SessionModels, SessionFolder, SessionProcesses, SessionCall
         let text = CallReader(microphone: microphone, call: call)
         let writing = WritingReader(
             callText: WritingCallText(text: text),
-            saving: transcriptFile.map {
+            saving: transcriptFile.map { _ in
                 PacedTextSaving(pacing: SavePacing(
-                    saving: TranscriptDestination(file: SignpostedTranscriptFile(base: $0, intervals: boundary.intervals)),
+                    saving: TranscriptDestination(pieces: self),
                     failureReport: transcriptFailures,
                     pause: { [boundary] in try await boundary.time.sleep(SessionPieces.transcriptInterval) }
                 ))
             }
         )
         self.writing = writing
-        if let output = readingOutput {
-            readingObservation = Task {
-                for await state in writing.updates.removingRepeats() { output.yield(state) }
-                output.finish()
-            }
+        readingObservation = Task { [readingOutput] in
+            for await state in writing.updates.removingRepeats() { readingOutput.yield(state) }
+            readingOutput.finish()
         }
         await writing.start(enabled: enabled)
     }
@@ -181,16 +198,18 @@ actor SessionPieces: SessionModels, SessionFolder, SessionProcesses, SessionCall
 
     func stop() async throws {
 
-        if let made { await summaries.waiting(made.url) }
         await writing?.stop()
         await readingObservation?.value
+        // Saving calls back into these pieces; release the stopped reader's destination.
+        writing = nil
+        readingObservation = nil
     }
 
     private func track(_ sessionSide: SessionSide, side: ComposerSide) -> CallSide? {
 
         guard let destination = sides[sessionSide], let file = destination.track else { return nil }
         let boundary = boundary
-        let adapter = TrackText(recognizerSource: { SignpostedRecognizer(base: BoundaryRecognizer(base: try await boundary.recognizers.recognizer(for: side)), intervals: boundary.intervals) })
+        let adapter = RecognitionStream(recognizerSource: { SignpostedRecognizer(base: BoundaryRecognizer(base: try await boundary.recognizers.recognizer(for: side)), intervals: boundary.intervals) })
         // A transient capture writes nothing, so its track would never cover what fill-in reads.
         let written = boundary.capturePersistence == .recorded ? WrittenTrack(track: file) : nil
         return CallSide(audio: destination.audio, text: adapter, written: written, sampleRate: TrackFile.sampleRate)
